@@ -1,4 +1,7 @@
+import copy
+import threading
 import uuid
+from collections import OrderedDict
 
 from starlette.concurrency import run_in_threadpool
 
@@ -1288,7 +1291,38 @@ def llm_text(jev,texto, fin):
 
     return {"global":result}
 
+CACHE_GLOBALES_MAX = 256
+_cache_globales = OrderedDict()  # (texto, fin) -> resultado, del menos al más reciente
+_lock_cache_globales = threading.Lock()
+
+
+def _con_ids_nuevos(resultado):
+    """Copia del resultado con un id nuevo en cada comentario, para que dos análisis no compartan ids."""
+    copia = copy.deepcopy(resultado)
+    for bloque in copia:
+        for comentarios in bloque.values():
+            for comentario in comentarios:
+                comentario["id"] = str(uuid.uuid4())
+    return copia
+
+
 def globales(texto, fin):
+    """Análisis global del texto. Se cachea porque el navegador lo pide cada vez que se analiza un párrafo,
+    aunque el texto no haya cambiado, y es la parte más cara (el texto completo pasa por el modelo)."""
+    clave = (texto, tuple(fin) if isinstance(fin, list) else fin)
+    with _lock_cache_globales:
+        if clave in _cache_globales:
+            _cache_globales.move_to_end(clave)
+            return _con_ids_nuevos(_cache_globales[clave])
+    resultado = _calcular_globales(texto, fin)
+    with _lock_cache_globales:
+        _cache_globales[clave] = resultado
+        if len(_cache_globales) > CACHE_GLOBALES_MAX:
+            _cache_globales.popitem(last=False)
+    return _con_ids_nuevos(resultado)
+
+
+def _calcular_globales(texto, fin):
     result = []
     estadisticas = stadistics_text(texto)
     result.append(estadisticas)
