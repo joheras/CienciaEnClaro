@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 
 import numpy as np
 import torch
@@ -39,7 +40,7 @@ DEFAULT_TEMPLATE = "Premise: {premise}\nHypothesis: {hypothesis}"
 
 class OpenJevCrossEncoder:
     def __init__(self, path: str, subfolder: str | None = None, device: str | None = None, dtype=torch.bfloat16,
-                 bs: int = 32, max_len: int = 4096):
+                 bs: int = 32, max_len: int = 4096, max_batch_tokens: int = 16384):
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
         kw = {"subfolder": subfolder} if subfolder else {}
@@ -65,12 +66,30 @@ class OpenJevCrossEncoder:
         if tc.pad_token_id is None:
             tc.pad_token_id = self.tok.pad_token_id
         self.backbone = getattr(self.model, self.model.base_model_prefix)
-        self.bs, self.max_len = bs, max_len
+        self.bs, self.max_len, self.max_batch_tokens = bs, max_len, max_batch_tokens
+        self.lock = threading.Lock()
 
     def _encode(self, pairs):
         texts = [self.template.format(premise=p.strip(), hypothesis=h.strip()) for p, h in pairs]
         enc = self.tok(texts, truncation=True, max_length=self.max_len, padding=True, return_tensors="pt")
         return {k: v.to(self.device) for k, v in enc.items()}
+
+    def _batches(self, pairs):
+        """Index batches sorted by token length, each at most `bs` pairs and `max_batch_tokens` padded
+        tokens: short sentences go 32 at a time, long document windows a few at a time, so the
+        activation peak stays bounded on a GPU shared with Ollama."""
+        texts = [self.template.format(premise=p.strip(), hypothesis=h.strip()) for p, h in pairs]
+        lens = [len(ids) for ids in self.tok(texts, truncation=True, max_length=self.max_len)["input_ids"]]
+        batch, batch_max = [], 0
+        for k in sorted(range(len(pairs)), key=lens.__getitem__):
+            longest = max(batch_max, lens[k])
+            if batch and (len(batch) >= self.bs or longest * (len(batch) + 1) > self.max_batch_tokens):
+                yield batch
+                batch, longest = [], lens[k]
+            batch.append(k)
+            batch_max = longest
+        if batch:
+            yield batch
 
     @torch.no_grad()
     def _pooled(self, enc):
@@ -86,14 +105,22 @@ class OpenJevCrossEncoder:
             out.append(self._pooled(self._encode(pairs[i:i + self.bs])).float().cpu().numpy())
         return np.concatenate(out, 0)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def predict(self, pairs) -> np.ndarray:
-        """Softmax probabilities [contradiction, entailment, neutral] per pair."""
-        out = []
-        for i in range(0, len(pairs), self.bs):
-            logits = self.model.score(self._pooled(self._encode(pairs[i:i + self.bs]))).float()
-            out.append(torch.softmax(logits, -1).cpu().numpy())
-        return np.concatenate(out, 0)
+        """Softmax probabilities [contradiction, entailment, neutral] per pair.
+
+        Pairs are sorted by length so each batch carries little padding, and every forward pass holds
+        `self.lock`: concurrent requests take turns batch by batch instead of running on the GPU at the
+        same time (which would only compete for memory)."""
+        if len(pairs) == 0:
+            return np.zeros((0, 3), np.float32)
+        out = np.empty((len(pairs), 3), np.float32)
+        for idx in self._batches(pairs):
+            enc = self._encode([pairs[k] for k in idx])
+            with self.lock:
+                logits = self.model.score(self._pooled(enc)).float()
+                out[idx] = torch.softmax(logits, -1).cpu().numpy()
+        return out
 
     def rerank(self, question: str, options, hyp_fmt: str = "The correct answer is: {}") -> int:
         """Zero-shot multiple choice: option with the highest P(entailment) given the question as premise."""

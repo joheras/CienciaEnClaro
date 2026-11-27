@@ -2,7 +2,7 @@ from modules.auxiliares_lexsem import *
 from modules.auxiliares_morfosintaxis import *
 import spacy
 
-nlp = spacy.load("es_core_news_sm")
+from modules.nlp_compartido import nlp
 
 def lematizar(palabra):
     return nlp(palabra)[0].lemma_

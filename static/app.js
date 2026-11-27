@@ -823,6 +823,15 @@ async function reanalyzeModifiedParagraphs() {
     comments = comments.filter(c => !c.global);
 
     const textoCompleto = quill.getText();
+    // El análisis global no depende de los párrafos: se lanza ya y se recoge al final
+    const globalDataPromise = fetch("/analyse_document", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+            texto: textoCompleto,
+            intencionalidad: textIntentions
+        })
+    }).then(r => r.json());
 
     const paragraphs = Array.from(quill.root.querySelectorAll(BLOCK_SELECTOR))
         .filter(x =>
@@ -866,15 +875,8 @@ async function reanalyzeModifiedParagraphs() {
  */
     let globalComments = [];
 
-    const globalResponse = await fetch("/analyse_document", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({
-            texto: textoCompleto,
-            intencionalidad: textIntentions
-        })
-    });
-    const globalData = await globalResponse.json();
+    // Petición global lanzada al principio (en paralelo con los párrafos)
+    const globalData = await globalDataPromise;
 
 
     updateProgress(total, total, "global");
@@ -2281,6 +2283,15 @@ async function addCommentText() {
     updateParagraphFilter();
 
     const textoCompleto = quill.getText().trim();
+    // El análisis global no depende de los párrafos: se lanza ya y se recoge al final
+    const globalDataPromise = fetch("/analyse_document", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+            texto: textoCompleto,
+            intencionalidad: textIntentions
+        })
+    }).then(r => r.json());
 
 
     comments = [];
@@ -2356,14 +2367,8 @@ async function addCommentText() {
 
     let globalComments = [];
     updateProgress(total, total, "global");
-    const globalResponse = await fetch("/analyse_document", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({
-            texto: textoCompleto,
-            intencionalidad: textIntentions })
-    });
-    const globalData = await globalResponse.json();
+    // Petición global lanzada al principio (en paralelo con los párrafos)
+    const globalData = await globalDataPromise;
 
 
     updateProgress(total+1, total, "global");
@@ -2486,21 +2491,25 @@ async function addCommentParagraph() {
     let parrafo = paragraphText;
     comments = [];
     let data;
+    let globalData;
     try {
-        const globalResponse = await fetch('/analyse_document', {
-            method: "POST",
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-                texto: textoCompleto,
-                intencionalidad: textIntentions
+        // Las dos peticiones son independientes: se lanzan a la vez
+        const [globalResponse, response] = await Promise.all([
+            fetch('/analyse_document', {
+                method: "POST",
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({
+                    texto: textoCompleto,
+                    intencionalidad: textIntentions
+                })
+            }),
+            fetch("/analyse_paragraph", {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({"parrafo": parrafo, "start": start, intencionalidad: textIntentions})
             })
-        });
-        const globalData = await globalResponse.json();
-        const response = await fetch("/analyse_paragraph", {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({"parrafo": parrafo, "start": start, intencionalidad: textIntentions})
-        });
+        ]);
+        globalData = await globalResponse.json();
         paragraphData = await response.json();
     } catch (err) {
         console.error("Error analizando el párrafo:", err);

@@ -1,5 +1,7 @@
 import uuid
 
+from starlette.concurrency import run_in_threadpool
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -19,8 +21,6 @@ from modules.filtro_observaciones import *
 from spellchecker import SpellChecker
 import re
 from openjev_decide import OpenJev
-import gc
-import torch
 
 jev = OpenJev.from_pretrained("AlexWortega/openjev", subfolder="qwen3.5-4b-nli-v5", device="cuda")
 
@@ -42,7 +42,7 @@ async def root():
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 @app.post("/spellcheck")
-async def spellcheck(data: dict):
+def spellcheck(data: dict):
     texto = data.get("texto", "")
 
     matches = []
@@ -139,7 +139,7 @@ def dividir_parrafos(texto):
     return texto.split("\n")
 
 # Nos analiza todos los índices para un párrafo dado
-async def analizar_parrafo(jev,texto, inicioParrafo, texto_completo=None):
+def analizar_parrafo(jev,texto, inicioParrafo, texto_completo=None):
     result = []
 
     evaluaciones_llm = evaluate_sentences(jev,texto)
@@ -148,10 +148,10 @@ async def analizar_parrafo(jev,texto, inicioParrafo, texto_completo=None):
     total_oraciones = 0
     oraciones_largas = 0
 
-    resultado_morf = await morfosintaxis_paragraph(texto, inicioParrafo, evaluaciones_llm)
-    resultado_lexsem = await lexsem_paragraph(texto, inicioParrafo, evaluaciones_llm, evaluaciones_palabras_llm)
-    resultado_pragdis = await pragdisc_paragraph(texto, inicioParrafo, evaluaciones_llm)
-    resultado_estad = await stadistics_paragraph(texto, inicioParrafo)
+    resultado_morf = morfosintaxis_paragraph(texto, inicioParrafo, evaluaciones_llm)
+    resultado_lexsem = lexsem_paragraph(texto, inicioParrafo, evaluaciones_llm, evaluaciones_palabras_llm)
+    resultado_pragdis = pragdisc_paragraph(texto, inicioParrafo, evaluaciones_llm)
+    resultado_estad = stadistics_paragraph(texto, inicioParrafo)
 
     # Contar métricas
     frases = nltk.sent_tokenize(texto, language="spanish")
@@ -193,7 +193,7 @@ async def analyse_document(request: Request):
     data = await request.json()
     texto = data['texto']
     fin = data["intencionalidad"]
-    comentarios = await globales(texto, fin)
+    comentarios = await run_in_threadpool(globales, texto, fin)
     return JSONResponse(content={
         "comentarios_globales": comentarios
     })
@@ -204,11 +204,7 @@ async def analyse_paragraph(request: Request):
     data = await request.json()
     texto = data['parrafo']
     inicioParrafo = data['start']
-    #jev.ce.model.cuda()
-    result = await analizar_parrafo(jev,texto, inicioParrafo)
-    #jev.ce.model.cpu()
-    torch.cuda.empty_cache()
-    gc.collect()
+    result = await run_in_threadpool(analizar_parrafo, jev, texto, inicioParrafo)
     return JSONResponse(content=result)
 
 
@@ -221,29 +217,30 @@ async def analyse_text(request: Request):
     fin = data["intencionalidad"]
 
 
+    resultados = await run_in_threadpool(analizar_texto, texto, fin)
+    return JSONResponse(content=resultados)
+
+
+def analizar_texto(texto, fin):
     parrafos = dividir_parrafos(texto)
     resultados = {} # Aquí voy a almacenar todos los comentarios por parrafo
 
-    #jev.ce.model.cuda()
     inicio = 0
     for i, parrafo in enumerate(parrafos, start=1):
-        data_parrafo = await analizar_parrafo(jev,parrafo, inicio)
+        data_parrafo = analizar_parrafo(jev,parrafo, inicio)
         resultados[i] = {
             "comentarios": data_parrafo["comentarios"],
             "stats": data_parrafo["stats"]
         }
         inicio = inicio + len(parrafo) + 1 # +1 por el salto de línea
     resultados["global"] = {
-        #"comentarios": await stadistics_text(texto),
-        "comentarios": await globales(texto, fin),
+        #"comentarios": stadistics_text(texto),
+        "comentarios": globales(texto, fin),
     "stats": ""}
-    #jev.ce.model.cpu()
-    torch.cuda.empty_cache()
-    gc.collect()
-    return JSONResponse(content=resultados)
+    return resultados
 
 
-async def morfosintaxis_paragraph(texto, inicioParrafo, evaluaciones_llm=None):
+def morfosintaxis_paragraph(texto, inicioParrafo, evaluaciones_llm=None):
     """ Dado un párrafo devuelve un resumen de dicho párrafo con los índices morfosintácticos que no cumplen las características deseadas"""
     result = []
     oraciones_llm = evaluaciones_llm.get('oracion', []) if evaluaciones_llm else []
@@ -549,7 +546,7 @@ async def morfosintaxis_text(request: Request):
     return resultados
 
 
-async def lexsem_paragraph(texto, inicioParrafo, evaluaciones_llm=None, evaluaciones_palabra_llm=None):
+def lexsem_paragraph(texto, inicioParrafo, evaluaciones_llm=None, evaluaciones_palabra_llm=None):
     """ Dado un párrafo devuelve un resumen de dicho párrafo con los índices léxico-semánticos que no cumplen las características deseadas"""
     result = []
     oraciones_llm = evaluaciones_llm.get('oracion', []) if evaluaciones_llm else []
@@ -886,7 +883,7 @@ async def lexsem_text(request: Request):
     return resultados
 
 
-async def pragdisc_paragraph(texto, inicioParrafo, evaluaciones_llm=None):
+def pragdisc_paragraph(texto, inicioParrafo, evaluaciones_llm=None):
     """ Dado un párrafo devuelve un resumen de dicho párrafo con los índices pragmático-discursivos que no cumplen las características deseadas"""
     result = []
     finParrafo = inicioParrafo + len(texto)
@@ -1060,7 +1057,7 @@ def legibility_paragraph(texto, inicioParrafo, evaluaciones_llm=None):
     return result
 
 
-async def legibility_text(texto):
+def legibility_text(texto):
     " Dado un texto devuelve un resumen de dicho texto con los índices de legibilidad que no cumplen las características deseadas"
     #data = await request.json()
     #texto = data.get("text", "")
@@ -1138,7 +1135,7 @@ async def summary(request: Request):
     return JSONResponse(content=texto)
 
 
-async def stadistics_paragraph(texto, inicioParrafo):
+def stadistics_paragraph(texto, inicioParrafo):
     # Dado un párrafo devuelve un resumen de dicho párrafo con los índices estadísticos
     result = []
     finParrafo = inicioParrafo + len(texto)
@@ -1161,7 +1158,7 @@ async def stadistics_paragraph(texto, inicioParrafo):
     return result
 
 
-async def stadistics_text(texto):
+def stadistics_text(texto):
     " Dado un texto devuelve un resumen de dicho texto con los índices estadísticos"
     result = []
     inicioParrafo = 0
@@ -1186,7 +1183,7 @@ async def stadistics_text(texto):
     result.append(resumen)
     return {"global": result}
 
-async def llm_text(jev,texto, fin):
+def llm_text(jev,texto, fin):
     """ Dado un texto devuelve un resumen de dicho texto con los índices pragmático-discursivos que no cumplen las características deseadas evaluadas por un LLM"""
     result = []
     inicioParrafo = 0
@@ -1291,13 +1288,13 @@ async def llm_text(jev,texto, fin):
 
     return {"global":result}
 
-async def globales(texto, fin):
+def globales(texto, fin):
     result = []
-    estadisticas = await stadistics_text(texto)
+    estadisticas = stadistics_text(texto)
     result.append(estadisticas)
-    legibilidad = await legibility_text(texto)
+    legibilidad = legibility_text(texto)
     result.append(legibilidad)
-    pragmaticos = await llm_text(jev,texto, fin)
+    pragmaticos = llm_text(jev,texto, fin)
     result.append(pragmaticos)
     return result
 
@@ -1309,7 +1306,7 @@ async def generar_sugerencia(request: Request):
         oracion = data.get("oracion")
         palabra = data.get("palabra")
         criterio = data.get("criterio")
-        result = obtenerSugerencia(oracion, palabra, criterio)
+        result = await run_in_threadpool(obtenerSugerencia, oracion, palabra, criterio)
         return JSONResponse({"sugerencia": result})
     except Exception as e:
         import traceback
@@ -1321,7 +1318,7 @@ async def generar_tabla(request: Request):
     data = await request.json()
     texto = data["texto"]
 
-    resultado = generar_tabla_html(texto)
+    resultado = await run_in_threadpool(generar_tabla_html, texto)
 
     return JSONResponse(content=resultado)
 

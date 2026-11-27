@@ -21,7 +21,7 @@ def obtenerSugerenciaParrafo(comment):
     response: ChatResponse = chat(
         #model = "nichonauta/pepita-2-2b-it-v5",
         #model = "mistral",
-        model = "gemma4:12b",
+        model = "gemma4:e4b",
         messages = [
             {
                 "role": "user",
@@ -187,7 +187,7 @@ def obtenerSugerencia(oracion, palabra, criterio):
         #model = "nichonauta/pepita-2-2b-it-v5",
         #model = "mistral",
         #model = "gemma4:e4b",
-        model = "gemma4:12b",
+        model = "gemma4:e4b",
         messages = [
             {
                 "role": "user",

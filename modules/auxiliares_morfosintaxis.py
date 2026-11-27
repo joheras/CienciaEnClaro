@@ -4,7 +4,7 @@ import nltk
 import spacy
 import re
 
-nlp = spacy.load("es_core_news_sm")
+from modules.nlp_compartido import nlp
 
 
 def longitud_parrafo(texto):

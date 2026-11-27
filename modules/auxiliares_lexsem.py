@@ -7,7 +7,7 @@ import nltk
 nltk.download("own-1.4")
 nltk.download("wordnet")
 from nltk.corpus import wordnet as wn
-nlp = spacy.load("es_core_news_sm")
+from modules.nlp_compartido import nlp
 import textstat
 
 latinismos = set(["ab initio", "ad hoc", "ad infinitum", "a posteriori", "a priori", "corpore insepulto", "cum laude", "de facto",  "de iure", "ex cathedra", "grosso modo", "honoris causa", "in articulo mortis",

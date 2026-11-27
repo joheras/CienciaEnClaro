@@ -53,6 +53,12 @@ class OpenJev:
         device = os.environ.get("OPENJEV_DEVICE") or device
         if "OPENJEV_DTYPE" in os.environ:
             kw.setdefault("dtype", getattr(torch, os.environ["OPENJEV_DTYPE"]))
+        if "OPENJEV_MAX_BATCH_TOKENS" in os.environ:
+            kw.setdefault("max_batch_tokens", int(os.environ["OPENJEV_MAX_BATCH_TOKENS"]))
+        # GPU shared with Ollama: cap what PyTorch's caching allocator may hold (e.g. 0.5 = half the card),
+        # so the memory it keeps after a peak never starves the Ollama models
+        if "OPENJEV_GPU_FRACTION" in os.environ and torch.cuda.is_available() and (device or "cuda").startswith("cuda"):
+            torch.cuda.set_per_process_memory_fraction(float(os.environ["OPENJEV_GPU_FRACTION"]))
         return cls(OpenJevCrossEncoder(path, subfolder=subfolder, device=device, **kw))
 
     @staticmethod
@@ -74,22 +80,39 @@ class OpenJev:
         return [state[s:s + self.window_chars] for s in range(0, max(len(state) - 2000, 1), step)]
 
     def decide(self, state, questions: list) -> list:
-        state = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
-        windows = self._windows(state)
-        answers = []
-        for q in questions:
-            options = list(q["options"])
-            instr, crits = self._rubric(q["instructions"], options)
-            pairs = [(w, TEMPLATE.format(instr=instr, label=o, crit=crits[o])) for w in windows for o in options]
-            probs = self.ce.predict(pairs)[:, ENT].reshape(len(windows), len(options))
-            p = probs.max(0)  # a claim supported by any window is supported by the document
-            p = p / max(float(p.sum()), 1e-9)
-            if q["type"] == "noul":
-                yes = options.index("yes") if "yes" in options else len(options) - 1
-                answers.append({"noul": float(p[yes])})
-            else:
-                answers.append({"probabilities": {o: float(x) for o, x in zip(options, p)}})
-        return answers
+        return self.decide_batch([(state, questions)])[0]
+
+    def decide_batch(self, items: list) -> list:
+        """`items` = [(state, questions), ...]; returns one list of answers per item.
+        Every pair of every item goes through a single `predict` call, so the model runs full batches
+        instead of one tiny forward pass per question."""
+        pairs, plan = [], []
+        for state, questions in items:
+            state = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
+            windows = self._windows(state)
+            qplan = []
+            for q in questions:
+                options = list(q["options"])
+                instr, crits = self._rubric(q["instructions"], options)
+                qplan.append((q, options, len(pairs), len(windows)))
+                pairs.extend((w, TEMPLATE.format(instr=instr, label=o, crit=crits[o])) for w in windows for o in options)
+            plan.append(qplan)
+
+        ent = self.ce.predict(pairs)[:, ENT] if pairs else None
+        results = []
+        for qplan in plan:
+            answers = []
+            for q, options, start, n_windows in qplan:
+                probs = ent[start:start + n_windows * len(options)].reshape(n_windows, len(options))
+                p = probs.max(0)  # a claim supported by any window is supported by the document
+                p = p / max(float(p.sum()), 1e-9)
+                if q["type"] == "noul":
+                    yes = options.index("yes") if "yes" in options else len(options) - 1
+                    answers.append({"noul": float(p[yes])})
+                else:
+                    answers.append({"probabilities": {o: float(x) for o, x in zip(options, p)}})
+            results.append(answers)
+        return results
 
 
 def _demo():  # pragma: no cover - manual check

@@ -72,23 +72,6 @@ def evaluate_sentences(jev, texto):
             for descripcion in aspectos_oracion.values()
          ]
 
-    for item in oraciones:
-        texto_oracion = item["oracion"]
-
-        evaluaciones =  jev.decide(
-            texto_oracion,
-            instrucciones_oracion
-        )
-
-        for criterio, evaluacion in zip(aspectos_oracion.keys(), evaluaciones):
-            if evaluacion["noul"]>0.5:
-                resultados_oraciones.append({
-                    "inicio": item["inicio"],
-                    "oracion": texto_oracion,
-                    "aspecto": criterio,
-                    "razonamiento": ""
-                })
-
     instrucciones_parrafo = [
         {
             "type": "noul",
@@ -98,10 +81,21 @@ def evaluate_sentences(jev, texto):
         for descripcion in aspectos_parrafo.values()
     ]
 
-    evaluaciones_parrafo = jev.decide(
-        texto,
-        instrucciones_parrafo
+    # Todas las oraciones y el párrafo se evalúan en una única pasada por el modelo
+    *evaluaciones_oraciones, evaluaciones_parrafo = jev.decide_batch(
+        [(item["oracion"], instrucciones_oracion) for item in oraciones]
+        + [(texto, instrucciones_parrafo)]
     )
+
+    for item, evaluaciones in zip(oraciones, evaluaciones_oraciones):
+        for criterio, evaluacion in zip(aspectos_oracion.keys(), evaluaciones):
+            if evaluacion["noul"]>0.5:
+                resultados_oraciones.append({
+                    "inicio": item["inicio"],
+                    "oracion": item["oracion"],
+                    "aspecto": criterio,
+                    "razonamiento": ""
+                })
 
     resultados_parrafo = []
 
@@ -171,31 +165,35 @@ def evaluate_words(jev, texto):
 
     resultados = []
 
-    for oracion in oraciones:
+    instrucciones = [
+        {
+            "type": "noul",
+            "instructions": descripcion,
+            "options": ["no", "yes"]
+        }
+        for descripcion in aspectos.values()
+    ]
+
+    # Todas las oraciones se evalúan en una única pasada por el modelo
+    evaluaciones_oraciones = jev.decide_batch(
+        [(oracion["oracion"], instrucciones) for oracion in oraciones]
+    ) if oraciones else []
+
+    for oracion, evaluaciones in zip(oraciones, evaluaciones_oraciones):
         texto_oracion = oracion["oracion"]
         inicio_oracion = oracion["inicio"]
         fin_oracion = inicio_oracion + len(texto_oracion)
 
-        evaluaciones = jev.decide(texto_oracion,
-            [
-                {
-                    "type": "noul",
-                    "instructions": descripcion,
-                    "options": ["no", "yes"]
-                }
-                for descripcion in aspectos.values()
-                ]
-            )
-    for criterio, evaluacion in zip(aspectos.keys(), evaluaciones):
-        if evaluacion["noul"]>0.5:
-            resultados.append({
-                "palabra": "",
-                "inicio": inicio_oracion,
-                "fin": fin_oracion,
-                "aspecto": criterio,
-                "oracion": texto_oracion,
-                "inicioFrase": inicio_oracion
-            })
+        for criterio, evaluacion in zip(aspectos.keys(), evaluaciones):
+            if evaluacion["noul"]>0.5:
+                resultados.append({
+                    "palabra": "",
+                    "inicio": inicio_oracion,
+                    "fin": fin_oracion,
+                    "aspecto": criterio,
+                    "oracion": texto_oracion,
+                    "inicioFrase": inicio_oracion
+                })
 
     #instrucciones = {
     #    0: "sigla",
