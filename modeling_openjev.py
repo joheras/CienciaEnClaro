@@ -40,7 +40,7 @@ DEFAULT_TEMPLATE = "Premise: {premise}\nHypothesis: {hypothesis}"
 
 class OpenJevCrossEncoder:
     def __init__(self, path: str, subfolder: str | None = None, device: str | None = None, dtype=torch.bfloat16,
-                 bs: int = 32, max_len: int = 4096, max_batch_tokens: int = 16384):
+                 bs: int = 32, max_len: int = 4096, max_batch_tokens: int = 4096):
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
         kw = {"subfolder": subfolder} if subfolder else {}
@@ -116,11 +116,25 @@ class OpenJevCrossEncoder:
             return np.zeros((0, 3), np.float32)
         out = np.empty((len(pairs), 3), np.float32)
         for idx in self._batches(pairs):
-            enc = self._encode([pairs[k] for k in idx])
+            self._predict_batch(pairs, idx, out)
+        return out
+
+    def _predict_batch(self, pairs, idx, out):
+        """Runs one batch; if the GPU runs out of memory (e.g. Ollama is using it), splits it in half and retries."""
+        enc = self._encode([pairs[k] for k in idx])
+        try:
             with self.lock:
                 logits = self.model.score(self._pooled(enc)).float()
                 out[idx] = torch.softmax(logits, -1).cpu().numpy()
-        return out
+            return
+        except torch.OutOfMemoryError:
+            if len(idx) == 1:
+                raise
+        del enc
+        torch.cuda.empty_cache()
+        half = len(idx) // 2
+        self._predict_batch(pairs, idx[:half], out)
+        self._predict_batch(pairs, idx[half:], out)
 
     def rerank(self, question: str, options, hyp_fmt: str = "The correct answer is: {}") -> int:
         """Zero-shot multiple choice: option with the highest P(entailment) given the question as premise."""

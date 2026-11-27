@@ -23,6 +23,10 @@ import json
 import os
 
 import numpy as np
+
+# Less fragmentation on a GPU shared with Ollama; must be set before torch makes its first CUDA allocation
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import torch
 
 from modeling_openjev import ENT, OpenJevCrossEncoder
