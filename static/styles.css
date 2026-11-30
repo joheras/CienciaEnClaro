@@ -751,6 +751,13 @@ input:checked + .slider:before {
   font-size: 14px;
 }
 
+#waitEstimate {
+  margin-top: 4px;
+  text-align: center;
+  font-size: 13px;
+  color: #555;
+}
+
 /* Texto "En proceso..." */
 .loadingContent {
   display: flex;

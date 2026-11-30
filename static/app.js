@@ -822,7 +822,12 @@ async function reanalyzeModifiedParagraphs() {
 
     comments = comments.filter(c => !c.global);
 
+    const unidadesCambiados = changed.map(par => contarUnidadesParrafo(par.text));
+    waitEstimate.begin(unidadesCambiados.reduce((a, b) => a + b, 0));
+    let unidadesHechas = 0;
+
     const textoCompleto = quill.getText();
+    await waitEstimate.fetchEstado();
     // El análisis global no depende de los párrafos: se lanza ya y se recoge al final
     const globalDataPromise = fetch("/analyse_document", {
         method: "POST",
@@ -837,12 +842,14 @@ async function reanalyzeModifiedParagraphs() {
         .filter(x =>
         x.textContent.replace(/\u200B/g, "").trim().length > 0);
 
-    for (const par of changed) {
+    for (const [k, par] of changed.entries()) {
         const p = paragraphs[par.index - 1];
         if (!p) continue;
         const start = quill.getIndex(Quill.find(p));
 
         const data = await analyzeSingleParagraph(par.text, start);
+        unidadesHechas += unidadesCambiados[k];
+        waitEstimate.progress(unidadesHechas);
         comments = comments.filter(c => c.paragraph !== par.index);
         data.forEach(item => {
             comments.push(buildComment(item, par.text, par.index, start));
@@ -908,6 +915,7 @@ async function reanalyzeModifiedParagraphs() {
     updateParagraphFilter();
     updateParagraphNumbers();
     updateAnalyzeButton();
+    waitEstimate.stop();
     overlay.style.display = "none";
     analysisPerformed = true;
     lastStructure = getDocumentStructureSignature();
@@ -2283,6 +2291,7 @@ async function addCommentText() {
     updateParagraphFilter();
 
     const textoCompleto = quill.getText().trim();
+    await waitEstimate.fetchEstado();
     // El análisis global no depende de los párrafos: se lanza ya y se recoge al final
     const globalDataPromise = fetch("/analyse_document", {
         method: "POST",
@@ -2311,6 +2320,11 @@ async function addCommentText() {
     let current = 0;
     updateProgress(current, total, "paragraph");
 
+    const unidadesPorParrafo = paragraphsArray.map(p =>
+        contarUnidadesParrafo(p.textContent.replace(/\u200B/g, "").trim()));
+    waitEstimate.begin(unidadesPorParrafo.reduce((a, b) => a + b, 0));
+    let unidadesHechas = 0;
+
     lastAnalyzedParagraphs = {}
 
     for (let p of paragraphsArray) {
@@ -2324,6 +2338,8 @@ async function addCommentText() {
         const start = quill.getIndex(Quill.find(p));
 
         const data = await analyzeSingleParagraph(text, start);
+        unidadesHechas += unidadesPorParrafo[current];
+        waitEstimate.progress(unidadesHechas);
 
         data.forEach(item => {
             comments.push(
@@ -2394,6 +2410,7 @@ async function addCommentText() {
 
     updateGenerateSuggestionButton();
     // ocultar overlay
+    waitEstimate.stop();
     overlay.style.display ="none";
     analysisPerformed=true;
     lastStructure = getDocumentStructureSignature();
@@ -2489,6 +2506,8 @@ async function addCommentParagraph() {
     overlay.style.display = "flex";
 
     let parrafo = paragraphText;
+    await waitEstimate.fetchEstado();
+    waitEstimate.begin(contarUnidadesParrafo(paragraphText));
     comments = [];
     let data;
     let globalData;
@@ -2513,6 +2532,7 @@ async function addCommentParagraph() {
         paragraphData = await response.json();
     } catch (err) {
         console.error("Error analizando el párrafo:", err);
+        waitEstimate.stop();
         overlay.style.display = "none";
         return;
     }
@@ -2555,6 +2575,7 @@ async function addCommentParagraph() {
 
     updateGenerateSuggestionButton();
     // Ocultar overlay
+    waitEstimate.stop();
     overlay.style.display = "none";
 }
 
@@ -3441,6 +3462,77 @@ function getChangedParagraphs() {
     });
     return changes;
 }
+
+// Unidades de trabajo de un párrafo, contadas como en el servidor (modules/cola.py):
+// una por oración y media más por la evaluación del párrafo completo.
+function contarUnidadesParrafo(texto) {
+    const oraciones = (texto.match(/[^.!?\n]+[.!?]+|[^\n]+(?=\n|$)/g) || []).filter(o => o.trim());
+    return oraciones.length + 0.5;
+}
+
+function formatearDuracion(segundos) {
+    if (segundos < 60) return `${segundos} s`;
+    const min = Math.floor(segundos / 60);
+    const seg = Math.round((segundos % 60) / 5) * 5;  // de 5 en 5 para que no baile
+    return seg ? `${min} min ${seg} s` : `${min} min`;
+}
+
+// Tiempo de espera estimado mientras se analiza.
+// Empieza con el estado del servidor (cuántos análisis hay en curso y cuánto tarda cada oración) y,
+// en los análisis de varios párrafos, se corrige con el ritmo real tras cada párrafo terminado.
+const waitEstimate = {
+    timer: null,
+    start: 0,
+    end: 0,
+    totalUnits: 0,
+    estado: null,
+
+    // Se llama antes de lanzar las peticiones del análisis: si no, el servidor contaría
+    // las nuestras como si fueran de otro usuario y la estimación saldría el doble.
+    async fetchEstado() {
+        try {
+            this.estado = await (await fetch("/estado_cola")).json();
+        } catch (e) {
+            this.estado = null;
+        }
+    },
+
+    begin(units) {
+        this.stop();
+        this.start = Date.now();
+        this.totalUnits = units;
+        this.end = 0;
+        if (this.estado) {
+            const segundos = units * this.estado.seg_por_unidad * (this.estado.peticiones_en_curso + 1);
+            this.end = this.start + segundos * 1000;
+        }
+        this.timer = setInterval(() => this.render(), 1000);
+        this.render();
+    },
+
+    progress(doneUnits) {
+        if (!this.timer || doneUnits <= 0) return;
+        const elapsed = Date.now() - this.start;
+        this.end = Date.now() + elapsed / doneUnits * (this.totalUnits - doneUnits);
+        this.render();
+    },
+
+    render() {
+        const el = document.getElementById("waitEstimate");
+        if (!el || !this.end) return;
+        const segundos = Math.round((this.end - Date.now()) / 1000);
+        el.textContent = segundos > 3
+            ? `Tiempo restante estimado: ${formatearDuracion(segundos)}`
+            : "Terminando…";
+    },
+
+    stop() {
+        clearInterval(this.timer);
+        this.timer = null;
+        const el = document.getElementById("waitEstimate");
+        if (el) el.textContent = "";
+    }
+};
 
 function updateProgress(current, total, mode="paragraph") {
     const bar = document.getElementById("progressBar");

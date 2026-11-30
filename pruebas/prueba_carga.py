@@ -106,7 +106,7 @@ async def escribir(c, doc):
         await asyncio.sleep(random.uniform(1, 3))
 
 
-async def usuario(n, url, fin, rampa, pesos, prob_edicion):
+async def usuario(n, url, fin, rampa, pesos, prob_edicion, corrector):
     await asyncio.sleep(rampa * n)  # las personas van entrando poco a poco
     doc = Documento(n)
     async with httpx.AsyncClient(base_url=url, timeout=600, follow_redirects=True) as c:
@@ -114,7 +114,8 @@ async def usuario(n, url, fin, rampa, pesos, prob_edicion):
         while time.monotonic() < fin:
             if random.random() < prob_edicion:
                 doc.editar()
-            await escribir(c, doc)
+            if corrector:
+                await escribir(c, doc)
             accion = random.choices([analizar_parrafo, sugerencia, analizar_texto],
                                     weights=pesos)[0]
             t = time.perf_counter()
@@ -151,15 +152,19 @@ async def main():
     ap.add_argument("--duracion", type=int, default=300, help="segundos")
     ap.add_argument("--rampa", type=float, default=3, help="segundos entre la entrada de cada usuario")
     ap.add_argument("--sin-sugerencias", action="store_true", help="no pedir sugerencias a Ollama")
+    ap.add_argument("--solo-texto-completo", action="store_true",
+                    help="cada acción es un análisis del texto completo, sin corrector ni sugerencias")
     ap.add_argument("--prob-edicion", type=float, default=0.5,
                     help="probabilidad de que el usuario edite el texto antes de cada acción")
     a = ap.parse_args()
     pesos = [55, 0, 15] if a.sin_sugerencias else [55, 30, 15]
+    if a.solo_texto_completo:
+        pesos = [0, 0, 1]
     print(f"{a.usuarios} usuarios contra {a.url} durante {a.duracion} s "
           f"({len(Documento(0).parrafos)} párrafos en el texto, prob. de edición {a.prob_edicion})")
     t0 = time.monotonic()
     fin = t0 + a.duracion
-    await asyncio.gather(*(usuario(n, a.url, fin, a.rampa, pesos, a.prob_edicion) for n in range(a.usuarios)))
+    await asyncio.gather(*(usuario(n, a.url, fin, a.rampa, pesos, a.prob_edicion, not a.solo_texto_completo) for n in range(a.usuarios)))
     informe(time.monotonic() - t0)
 
 

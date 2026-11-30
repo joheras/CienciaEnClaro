@@ -20,6 +20,7 @@ from modules.models import *
 from modules.pragdisc import *
 from modules.observaciones_llm import *
 from modules.filtro_observaciones import *
+from modules.cola import EstimadorEspera, unidades_parrafo, unidades_documento
 
 from spellchecker import SpellChecker
 import re
@@ -36,6 +37,14 @@ spell = SpellChecker(language="es")
 #spell.word_frequency.load_words(vocabulario_spacy)
 
 app = FastAPI()
+estimador = EstimadorEspera()
+
+
+@app.get("/estado_cola")
+def estado_cola():
+    """Datos para que el navegador estime cuánto tardará un análisis: tiempo = unidades x seg_por_unidad x
+    (peticiones_en_curso + 1). Las unidades se cuentan igual que en modules/cola.py."""
+    return estimador.estado()
 
 @app.get("/")
 async def root():
@@ -196,7 +205,9 @@ async def analyse_document(request: Request):
     data = await request.json()
     texto = data['texto']
     fin = data["intencionalidad"]
-    comentarios = await run_in_threadpool(globales, texto, fin)
+    unidades = 0 if globales_en_cache(texto, fin) else unidades_documento(texto)
+    with estimador.trabajo(unidades):
+        comentarios = await run_in_threadpool(globales, texto, fin)
     return JSONResponse(content={
         "comentarios_globales": comentarios
     })
@@ -207,7 +218,8 @@ async def analyse_paragraph(request: Request):
     data = await request.json()
     texto = data['parrafo']
     inicioParrafo = data['start']
-    result = await run_in_threadpool(analizar_parrafo, jev, texto, inicioParrafo)
+    with estimador.trabajo(unidades_parrafo(texto)):
+        result = await run_in_threadpool(analizar_parrafo, jev, texto, inicioParrafo)
     return JSONResponse(content=result)
 
 
@@ -220,7 +232,9 @@ async def analyse_text(request: Request):
     fin = data["intencionalidad"]
 
 
-    resultados = await run_in_threadpool(analizar_texto, texto, fin)
+    unidades = sum(unidades_parrafo(p) for p in dividir_parrafos(texto)) + unidades_documento(texto)
+    with estimador.trabajo(unidades):
+        resultados = await run_in_threadpool(analizar_texto, texto, fin)
     return JSONResponse(content=resultados)
 
 
@@ -835,7 +849,7 @@ def lexsem_paragraph(texto, inicioParrafo, evaluaciones_llm=None, evaluaciones_p
                     "name": "siglas",
                     "suggestion": "false",
                     "oracion": oracion,
-                    "inicioFrase": inicioFrase
+                    "inicioFrase": inicioParrafo + sent.start_char
                 }
                 result.append(resumen)
 #            if latinism(palabra):
@@ -1306,10 +1320,19 @@ def _con_ids_nuevos(resultado):
     return copia
 
 
+def _clave_globales(texto, fin):
+    return (texto, tuple(fin) if isinstance(fin, list) else fin)
+
+
+def globales_en_cache(texto, fin):
+    with _lock_cache_globales:
+        return _clave_globales(texto, fin) in _cache_globales
+
+
 def globales(texto, fin):
     """Análisis global del texto. Se cachea porque el navegador lo pide cada vez que se analiza un párrafo,
     aunque el texto no haya cambiado, y es la parte más cara (el texto completo pasa por el modelo)."""
-    clave = (texto, tuple(fin) if isinstance(fin, list) else fin)
+    clave = _clave_globales(texto, fin)
     with _lock_cache_globales:
         if clave in _cache_globales:
             _cache_globales.move_to_end(clave)
