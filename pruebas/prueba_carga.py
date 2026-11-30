@@ -31,6 +31,12 @@ CRITERIOS = ["lexFrec", "tecnicismo", "largas", "extranjerismo", "baul"]
 
 tiempos = defaultdict(list)   # acción -> [segundos]
 errores = defaultdict(list)   # acción -> [descripción]
+estimaciones = []             # (estimado al empezar, real) de cada análisis completo, en segundos
+
+
+def unidades_parrafo(texto):
+    """Igual que contarUnidadesParrafo en static/app.js."""
+    return len([o for o in re.findall(r"[^.!?\n]+[.!?]+|[^\n]+(?=\n|$)", texto) if o.strip()]) + 0.5
 
 
 class Documento:
@@ -80,6 +86,16 @@ async def analizar_parrafo(c, doc):
 
 
 async def analizar_texto(c, doc):
+    # Primera estimación, calculada como el navegador antes de lanzar sus peticiones
+    estimado = None
+    try:
+        estado = (await c.get("/estado_cola")).json()
+        unidades = sum(unidades_parrafo(p) for p in doc.parrafos)
+        estimado = unidades * estado["seg_por_unidad"] * (estado["peticiones_en_curso"] + 1)
+    except Exception:
+        pass
+    t = time.perf_counter()
+
     async def parrafos():
         for i, p in enumerate(doc.parrafos):
             await medir("analyse_paragraph", post(c, "/analyse_paragraph",
@@ -88,6 +104,8 @@ async def analizar_texto(c, doc):
         medir("analyse_document", post(c, "/analyse_document", {"texto": doc.texto, "intencionalidad": INTENCION})),
         parrafos(),
     )
+    if estimado is not None:
+        estimaciones.append((estimado, time.perf_counter() - t))
 
 
 async def sugerencia(c, doc):
@@ -138,6 +156,13 @@ def informe(duracion_real):
         if xs:
             fila += f" {statistics.mean(xs):6.1f}s {percentil(xs, 50):6.1f}s {percentil(xs, 95):6.1f}s {max(xs):6.1f}s"
         print(fila)
+    if estimaciones:
+        ratios = [real / est for est, real in estimaciones if est > 0]
+        desvio = [abs(real - est) for est, real in estimaciones]
+        print(f"\nEstimación inicial del tiempo de espera ({len(estimaciones)} análisis completos):")
+        print(f"  real / estimado: mediana {statistics.median(ratios):.2f}, "
+              f"p10 {percentil(ratios, 10):.2f}, p90 {percentil(ratios, 90):.2f}  (1.00 = exacto)")
+        print(f"  error absoluto: mediana {statistics.median(desvio):.0f} s, p90 {percentil(desvio, 90):.0f} s")
     if errores:
         print("\nErrores (primeros de cada tipo):")
         for accion, es in errores.items():

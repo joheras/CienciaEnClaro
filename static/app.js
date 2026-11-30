@@ -3470,10 +3470,18 @@ function contarUnidadesParrafo(texto) {
     return oraciones.length + 0.5;
 }
 
+// Para la primera estimación, que aún no se basa en ninguna medida real de este análisis
+function formatearDuracionAproximada(segundos) {
+    const redondeado = Math.max(10, Math.round(segundos / 10) * 10);
+    if (redondeado < 60) return `unos ${redondeado} s`;
+    return `unos ${Math.round(segundos / 60)} min`;
+}
+
 function formatearDuracion(segundos) {
     if (segundos < 60) return `${segundos} s`;
-    const min = Math.floor(segundos / 60);
-    const seg = Math.round((segundos % 60) / 5) * 5;  // de 5 en 5 para que no baile
+    const total = Math.round(segundos / 5) * 5;  // de 5 en 5 para que no baile
+    const min = Math.floor(total / 60);
+    const seg = total % 60;
     return seg ? `${min} min ${seg} s` : `${min} min`;
 }
 
@@ -3486,6 +3494,7 @@ const waitEstimate = {
     end: 0,
     totalUnits: 0,
     estado: null,
+    measured: false,  // true en cuanto hay un párrafo terminado con el que medir el ritmo real
 
     // Se llama antes de lanzar las peticiones del análisis: si no, el servidor contaría
     // las nuestras como si fueran de otro usuario y la estimación saldría el doble.
@@ -3501,6 +3510,7 @@ const waitEstimate = {
         this.stop();
         this.start = Date.now();
         this.totalUnits = units;
+        this.measured = false;
         this.end = 0;
         if (this.estado) {
             const segundos = units * this.estado.seg_por_unidad * (this.estado.peticiones_en_curso + 1);
@@ -3513,6 +3523,7 @@ const waitEstimate = {
     progress(doneUnits) {
         if (!this.timer || doneUnits <= 0) return;
         const elapsed = Date.now() - this.start;
+        this.measured = true;
         this.end = Date.now() + elapsed / doneUnits * (this.totalUnits - doneUnits);
         this.render();
     },
@@ -3521,8 +3532,9 @@ const waitEstimate = {
         const el = document.getElementById("waitEstimate");
         if (!el || !this.end) return;
         const segundos = Math.round((this.end - Date.now()) / 1000);
+        const duracion = this.measured ? formatearDuracion(segundos) : formatearDuracionAproximada(segundos);
         el.textContent = segundos > 3
-            ? `Tiempo restante estimado: ${formatearDuracion(segundos)}`
+            ? `Tiempo restante estimado: ${duracion}`
             : "Terminando…";
     },
 
