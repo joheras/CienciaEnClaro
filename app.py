@@ -1136,7 +1136,7 @@ async def summary(request: Request):
     data = await request.json()
     data = data['text']
     caracteres = len(data)
-    silabas = contar_silabas(data)
+    silabas = textstat.syllable_count(data, lang="es")
     palabras = textstat.lexicon_count(data, removepunct=True)
     frases = textstat.sentence_count(data)
 
@@ -1147,7 +1147,7 @@ async def summary(request: Request):
     texto = texto + '\n' + 'Media de caracteres por palabra: ' + str(round(caracteres / palabras, 2))
     texto = texto + '\n' + 'Media de sílabas por palabra: ' + str(round(silabas / palabras, 2))
     texto = texto + '\n' + 'Media de palabras por frase: ' + str(round(palabras / frases, 2))
-    texto = texto + '\n' + "Índice de Fernández-Huerta: " + str(round(fernandez_huerta(data), 2))
+    texto = texto + '\n' + "Índice de Fernández-Huerta: " + str(round(textstat.fernandez_huerta(data), 2))
 
     return JSONResponse(content=texto)
 
@@ -1158,7 +1158,7 @@ def stadistics_paragraph(texto, inicioParrafo):
     finParrafo = inicioParrafo + len(texto)
 
     caracteres = len(texto)
-    silabas = contar_silabas(texto)
+    silabas = textstat.syllable_count(texto, lang="es")
     palabras = textstat.lexicon_count(texto, removepunct=True)
     frases = textstat.sentence_count(texto)
     resumen = {
@@ -1182,7 +1182,7 @@ def stadistics_text(texto):
     finParrafo = inicioParrafo + len(texto)
 
     caracteres = len(texto)
-    silabas = contar_silabas(texto)
+    silabas = textstat.syllable_count(texto, lang="es")
     palabras = textstat.lexicon_count(texto, removepunct=True)
     frases = textstat.sentence_count(texto)
     fernandez= str(round(fernandez_huerta(texto), 2)).replace(".", ",")
