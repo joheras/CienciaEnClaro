@@ -9,6 +9,7 @@ nltk.download("wordnet")
 from nltk.corpus import wordnet as wn
 from modules.nlp_compartido import nlp
 import textstat
+from modules.auxiliares_legibility import silabas_palabra
 
 latinismos = set(["ab initio", "ad hoc", "ad infinitum", "a posteriori", "a priori", "corpore insepulto", "cum laude", "de facto",  "de iure", "ex cathedra", "grosso modo", "honoris causa", "in articulo mortis",
               "in illo tempore", "in memoriam", "in pectore", "in situ", "ipso facto", "motu proprio", "nemine discrepante", "post mortem", "sine die", "sine qua non", "sub iudice",
@@ -94,7 +95,7 @@ def nominalizada(palabra):
     return palabra in nominalizaciones
 
 def largas(palabra):
-    numSilabas = textstat.syllable_count(palabra, lang="es")
+    numSilabas = silabas_palabra(palabra)
     if numSilabas>5:
         return True
     elif len(palabra)>10:

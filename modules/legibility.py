@@ -29,7 +29,7 @@ def media_palabras_frases(texto):
 def media_silabas_palabras(texto):
     """Dado un texto devuelve la media de las sílabas por palabra"""
     numPal = textstat.lexicon_count(texto)
-    numSilabas = textstat.syllable_count(texto, lang="es")
+    numSilabas = contar_silabas(texto)
     return round(numSilabas/numPal, 2)
 
 def longitud(texto):
