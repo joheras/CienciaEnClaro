@@ -822,26 +822,25 @@ async function reanalyzeModifiedParagraphs() {
 
     comments = comments.filter(c => !c.global);
 
+    await waitEstimate.fetchEstado();
     const unidadesCambiados = changed.map(par => contarUnidadesParrafo(par.text));
     waitEstimate.begin(unidadesCambiados.reduce((a, b) => a + b, 0));
     let unidadesHechas = 0;
 
     const textoCompleto = quill.getText();
-    await waitEstimate.fetchEstado();
     // El análisis global no depende de los párrafos: se lanza ya y se recoge al final
-    const globalDataPromise = fetch("/analyse_document", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({
-            texto: textoCompleto,
-            intencionalidad: textIntentions
-        })
-    }).then(r => r.json());
+    const globalDataPromise = pedirJSON("/analyse_document", {
+        texto: textoCompleto,
+        intencionalidad: textIntentions
+    });
+    globalDataPromise.catch(() => {});  // si falla antes de esperarla, el error se trata al esperarla
 
     const paragraphs = Array.from(quill.root.querySelectorAll(BLOCK_SELECTOR))
         .filter(x =>
         x.textContent.replace(/\u200B/g, "").trim().length > 0);
 
+    let globalData;
+    try {
     for (const [k, par] of changed.entries()) {
         const p = paragraphs[par.index - 1];
         if (!p) continue;
@@ -883,7 +882,14 @@ async function reanalyzeModifiedParagraphs() {
     let globalComments = [];
 
     // Petición global lanzada al principio (en paralelo con los párrafos)
-    const globalData = await globalDataPromise;
+    globalData = await globalDataPromise;
+    } catch (err) {
+        // Los párrafos ya recalculados quedan actualizados; el resto sigue pendiente de recalcular
+        hasPendingChanges = modifiedParagraphs.size > 0;
+        renderComments();
+        terminarAnalisisConError(err);
+        return;
+    }
 
 
     updateProgress(total, total, "global");
@@ -2293,14 +2299,11 @@ async function addCommentText() {
     const textoCompleto = quill.getText().trim();
     await waitEstimate.fetchEstado();
     // El análisis global no depende de los párrafos: se lanza ya y se recoge al final
-    const globalDataPromise = fetch("/analyse_document", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({
-            texto: textoCompleto,
-            intencionalidad: textIntentions
-        })
-    }).then(r => r.json());
+    const globalDataPromise = pedirJSON("/analyse_document", {
+        texto: textoCompleto,
+        intencionalidad: textIntentions
+    });
+    globalDataPromise.catch(() => {});  // si falla antes de esperarla, el error se trata al esperarla
 
 
     comments = [];
@@ -2327,6 +2330,8 @@ async function addCommentText() {
 
     lastAnalyzedParagraphs = {}
 
+    let globalData;
+    try {
     for (let p of paragraphsArray) {
         const text = p.textContent.replace(/\u200B/g, "").trim();
         if (!text) continue;
@@ -2384,7 +2389,13 @@ async function addCommentText() {
     let globalComments = [];
     updateProgress(total, total, "global");
     // Petición global lanzada al principio (en paralelo con los párrafos)
-    const globalData = await globalDataPromise;
+    globalData = await globalDataPromise;
+    } catch (err) {
+        comments = [];
+        renderComments();
+        terminarAnalisisConError(err);
+        return;
+    }
 
 
     updateProgress(total+1, total, "global");
@@ -2506,6 +2517,7 @@ async function addCommentParagraph() {
     overlay.style.display = "flex";
 
     let parrafo = paragraphText;
+    const textoCompleto = quill.getText().trim();  // igual que en addCommentText: comparten la caché global
     await waitEstimate.fetchEstado();
     waitEstimate.begin(contarUnidadesParrafo(paragraphText));
     comments = [];
@@ -2513,27 +2525,16 @@ async function addCommentParagraph() {
     let globalData;
     try {
         // Las dos peticiones son independientes: se lanzan a la vez
-        const [globalResponse, response] = await Promise.all([
-            fetch('/analyse_document', {
-                method: "POST",
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({
-                    texto: textoCompleto,
-                    intencionalidad: textIntentions
-                })
+        [globalData, paragraphData] = await Promise.all([
+            pedirJSON('/analyse_document', {
+                texto: textoCompleto,
+                intencionalidad: textIntentions
             }),
-            fetch("/analyse_paragraph", {
-                method: "POST",
-                headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({"parrafo": parrafo, "start": start, intencionalidad: textIntentions})
-            })
+            pedirJSON("/analyse_paragraph", {"parrafo": parrafo, "start": start, intencionalidad: textIntentions})
         ]);
-        globalData = await globalResponse.json();
-        paragraphData = await response.json();
     } catch (err) {
-        console.error("Error analizando el párrafo:", err);
-        waitEstimate.stop();
-        overlay.style.display = "none";
+        renderComments();
+        terminarAnalisisConError(err);
         return;
     }
     // Procesamos comentarios por chunks para no bloquear el hilo
@@ -3172,14 +3173,40 @@ function getSentenceIdFromIndex(index) {
     return `${start} - ${end}`;
 }
 
-async function analyzeSingleParagraph(paragraphText, start) {
-    const response = await fetch("/analyse_paragraph", {
+// POST con JSON que lanza un error si el servidor no responde bien: código de error (p. ej. el 502/504
+// del proxy, que devuelve una página HTML), respuesta que no es JSON, o {"error": ...}, que es como avisa
+// el servidor cuando un análisis largo falla después de haber empezado a responder.
+async function pedirJSON(url, cuerpo) {
+    const response = await fetch(url, {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ parrafo: paragraphText, start, intencionalidad: textIntentions })
+        body: JSON.stringify(cuerpo)
     });
-
+    if (!response.ok) {
+        throw new Error(`${url} respondió ${response.status}`);
+    }
     const data = await response.json();
+    if (data && !Array.isArray(data) && data.error) {
+        throw new Error(`${url}: ${data.error}`);
+    }
+    return data;
+}
+
+// Si un análisis falla, la pantalla de espera no puede quedarse puesta: tapa toda la página y la única
+// salida sería recargar y perder el trabajo.
+function terminarAnalisisConError(err) {
+    console.error("Error en el análisis:", err);
+    waitEstimate.stop();
+    document.getElementById("analysisOverlay").style.display = "none";
+    analyzingParagraph = false;
+    updateAnalyzeButton();
+    alert("No se ha podido completar el análisis porque el servidor no ha respondido a tiempo. " +
+        "Espera un momento y vuelve a pulsar «Analizar»: lo que ya se había analizado irá más rápido.");
+}
+
+async function analyzeSingleParagraph(paragraphText, start) {
+    const data = await pedirJSON("/analyse_paragraph",
+        { parrafo: paragraphText, start, intencionalidad: textIntentions });
 
     if (Array.isArray(data)) return data;
     if (data.comentarios) return data.comentarios;

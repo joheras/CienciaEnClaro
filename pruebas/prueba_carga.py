@@ -43,18 +43,28 @@ def unidades_parrafo(texto):
 
 
 class Documento:
-    """El texto de un usuario. Cada edición cambia la primera frase, y con ella el texto completo."""
+    """El texto de un usuario: el de ejemplo, con todos sus párrafos marcados como de ese usuario y esa
+    ejecución, para que ningún párrafo coincida con el de otro usuario (con la caché por párrafo del
+    servidor, párrafos compartidos harían la prueba más optimista que el uso real). Cada edición cambia
+    un solo párrafo, elegido al azar, como cuando alguien corrige una frase."""
+
+    LINEAS = TEXTO_BASE.split("\n")
+    CON_TEXTO = [i for i, linea in enumerate(LINEAS) if linea.strip()]
 
     def __init__(self, usuario):
-        self.usuario, self.version = usuario, 0
+        self.usuario = usuario
+        self.versiones = [0] * len(self.CON_TEXTO)
         self._actualizar()
 
     def editar(self):
-        self.version += 1
+        self.versiones[random.randrange(len(self.versiones))] += 1
         self._actualizar()
 
     def _actualizar(self):
-        self.texto = f"Borrador {self.usuario}, versión {self.version}, prueba {EJECUCION}. {TEXTO_BASE}"
+        lineas = list(self.LINEAS)
+        for k, i in enumerate(self.CON_TEXTO):
+            lineas[i] = f"Borrador {self.usuario}-{EJECUCION}, versión {self.versiones[k]}. {lineas[i]}"
+        self.texto = "\n".join(lineas)
         self.parrafos = [p for p in self.texto.split("\n") if p.strip()]
 
     def inicio(self, i):
