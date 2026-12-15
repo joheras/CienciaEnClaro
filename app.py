@@ -276,7 +276,8 @@ async def analyse_paragraph(request: Request):
     data = await request.json()
     texto = data['parrafo']
     inicioParrafo = data['start']
-    return await respuesta_con_latido(unidades_parrafo(texto), analizar_parrafo, jev, texto, inicioParrafo)
+    unidades = 0 if parrafo_en_cache(texto) else unidades_parrafo(texto)
+    return await respuesta_con_latido(unidades, analizar_parrafo_cacheado, jev, texto, inicioParrafo)
 
 
 # Nos analiza todos los índices para todo el texto
@@ -298,7 +299,7 @@ def analizar_texto(texto, fin):
 
     inicio = 0
     for i, parrafo in enumerate(parrafos, start=1):
-        data_parrafo = analizar_parrafo(jev,parrafo, inicio)
+        data_parrafo = analizar_parrafo_cacheado(jev, parrafo, inicio)
         resultados[i] = {
             "comentarios": data_parrafo["comentarios"],
             "stats": data_parrafo["stats"]
@@ -1359,9 +1360,58 @@ def llm_text(jev,texto, fin):
 
     return {"global":result}
 
-CACHE_GLOBALES_MAX = 256
-_cache_globales = OrderedDict()  # (texto, fin) -> resultado, del menos al más reciente
-_lock_cache_globales = threading.Lock()
+class CacheLRU:
+    """Diccionario con un tamaño máximo que, al llenarse, descarta lo usado hace más tiempo.
+    Seguro entre hilos."""
+
+    def __init__(self, maximo):
+        self.maximo = maximo
+        self._datos = OrderedDict()  # del menos al más reciente
+        self._lock = threading.Lock()
+
+    def __contains__(self, clave):
+        with self._lock:
+            return clave in self._datos
+
+    def get(self, clave):
+        with self._lock:
+            if clave not in self._datos:
+                return None
+            self._datos.move_to_end(clave)
+            return self._datos[clave]
+
+    def put(self, clave, valor):
+        with self._lock:
+            self._datos[clave] = valor
+            self._datos.move_to_end(clave)
+            if len(self._datos) > self.maximo:
+                self._datos.popitem(last=False)
+
+
+_cache_globales = CacheLRU(256)    # (texto, fin) -> análisis global
+_cache_parrafos = CacheLRU(2048)   # texto del párrafo -> análisis con posiciones relativas al párrafo
+
+
+def parrafo_en_cache(texto):
+    return texto in _cache_parrafos
+
+
+def analizar_parrafo_cacheado(jev, texto, inicioParrafo):
+    """Como analizar_parrafo, pero reutiliza el análisis si ese párrafo ya se analizó: al reanalizar un
+    texto tras una corrección, solo cambia algún párrafo y el resto no necesita volver a pasar por la GPU.
+    El resultado no depende de dónde esté el párrafo en el texto, así que se guarda calculado en la
+    posición 0 y se desplaza a inicioParrafo al servirlo."""
+    resultado = _cache_parrafos.get(texto)
+    if resultado is None:
+        resultado = analizar_parrafo(jev, texto, 0)
+        _cache_parrafos.put(texto, resultado)
+    copia = copy.deepcopy(resultado)
+    for comentario in copia["comentarios"]:
+        comentario["id"] = str(uuid.uuid4())
+        for campo in ("start", "end", "inicioFrase"):
+            if isinstance(comentario.get(campo), int):
+                comentario[campo] += inicioParrafo
+    return copia
 
 
 def _con_ids_nuevos(resultado):
@@ -1379,23 +1429,17 @@ def _clave_globales(texto, fin):
 
 
 def globales_en_cache(texto, fin):
-    with _lock_cache_globales:
-        return _clave_globales(texto, fin) in _cache_globales
+    return _clave_globales(texto, fin) in _cache_globales
 
 
 def globales(texto, fin):
     """Análisis global del texto. Se cachea porque el navegador lo pide cada vez que se analiza un párrafo,
     aunque el texto no haya cambiado, y es la parte más cara (el texto completo pasa por el modelo)."""
     clave = _clave_globales(texto, fin)
-    with _lock_cache_globales:
-        if clave in _cache_globales:
-            _cache_globales.move_to_end(clave)
-            return _con_ids_nuevos(_cache_globales[clave])
-    resultado = _calcular_globales(texto, fin)
-    with _lock_cache_globales:
-        _cache_globales[clave] = resultado
-        if len(_cache_globales) > CACHE_GLOBALES_MAX:
-            _cache_globales.popitem(last=False)
+    resultado = _cache_globales.get(clave)
+    if resultado is None:
+        resultado = _calcular_globales(texto, fin)
+        _cache_globales.put(clave, resultado)
     return _con_ids_nuevos(resultado)
 
 
