@@ -3,7 +3,9 @@ import threading
 import uuid
 from collections import OrderedDict
 
-from starlette.concurrency import run_in_threadpool
+import functools
+
+import anyio
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, FileResponse
@@ -39,9 +41,29 @@ spell = SpellChecker(language="es")
 app = FastAPI()
 estimador = EstimadorEspera()
 
+# Los análisis y las llamadas a Ollama pasan casi todo el tiempo esperando turno en la GPU. Si usaran el
+# grupo de hilos por defecto (40), con muchos en cola lo ocuparían entero y dejarían sin hilo a todo lo
+# demás: servir la página y los estáticos, el corrector, /estado_cola. Por eso tienen su propio grupo.
+hilos_modelos = anyio.CapacityLimiter(200)
+
+
+async def en_hilo_modelos(func, *args):
+    return await anyio.to_thread.run_sync(functools.partial(func, *args), limiter=hilos_modelos)
+
+
+@app.middleware("http")
+async def frontend_sin_cache(request: Request, call_next):
+    """Sin Cache-Control, cada navegador decide cuánto reutiliza app.js y compañía, y tras un despliegue
+    puede seguir con la versión vieja. Con no-cache comprueba siempre si hay una nueva (si no la hay,
+    el servidor responde 304 y reutiliza su copia)."""
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
 
 @app.get("/estado_cola")
-def estado_cola():
+async def estado_cola():
     """Datos para que el navegador estime cuánto tardará un análisis: tiempo = unidades x seg_por_unidad x
     (peticiones_en_curso + 1). Las unidades se cuentan igual que en modules/cola.py."""
     return estimador.estado()
@@ -207,7 +229,7 @@ async def analyse_document(request: Request):
     fin = data["intencionalidad"]
     unidades = 0 if globales_en_cache(texto, fin) else unidades_documento(texto)
     with estimador.trabajo(unidades):
-        comentarios = await run_in_threadpool(globales, texto, fin)
+        comentarios = await en_hilo_modelos(globales, texto, fin)
     return JSONResponse(content={
         "comentarios_globales": comentarios
     })
@@ -219,7 +241,7 @@ async def analyse_paragraph(request: Request):
     texto = data['parrafo']
     inicioParrafo = data['start']
     with estimador.trabajo(unidades_parrafo(texto)):
-        result = await run_in_threadpool(analizar_parrafo, jev, texto, inicioParrafo)
+        result = await en_hilo_modelos(analizar_parrafo, jev, texto, inicioParrafo)
     return JSONResponse(content=result)
 
 
@@ -234,7 +256,7 @@ async def analyse_text(request: Request):
 
     unidades = sum(unidades_parrafo(p) for p in dividir_parrafos(texto)) + unidades_documento(texto)
     with estimador.trabajo(unidades):
-        resultados = await run_in_threadpool(analizar_texto, texto, fin)
+        resultados = await en_hilo_modelos(analizar_texto, texto, fin)
     return JSONResponse(content=resultados)
 
 
@@ -1363,7 +1385,7 @@ async def generar_sugerencia(request: Request):
         oracion = data.get("oracion")
         palabra = data.get("palabra")
         criterio = data.get("criterio")
-        result = await run_in_threadpool(obtenerSugerencia, oracion, palabra, criterio)
+        result = await en_hilo_modelos(obtenerSugerencia, oracion, palabra, criterio)
         return JSONResponse({"sugerencia": result})
     except Exception as e:
         import traceback
@@ -1375,7 +1397,7 @@ async def generar_tabla(request: Request):
     data = await request.json()
     texto = data["texto"]
 
-    resultado = await run_in_threadpool(generar_tabla_html, texto)
+    resultado = await en_hilo_modelos(generar_tabla_html, texto)
 
     return JSONResponse(content=resultado)
 
