@@ -4,11 +4,13 @@ import uuid
 from collections import OrderedDict
 
 import functools
+import json
+import traceback
 
 import anyio
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import uvicorn
 import asyncio
@@ -49,6 +51,40 @@ hilos_modelos = anyio.CapacityLimiter(200)
 
 async def en_hilo_modelos(func, *args):
     return await anyio.to_thread.run_sync(functools.partial(func, *args), limiter=hilos_modelos)
+
+
+# El proxy de la universidad que hay delante de Apache corta las respuestas que pasan 120 s sin enviar
+# nada (504). Con mucha carga, un análisis puede esperar más que eso su turno en la GPU.
+LATIDO_SEG = 15
+
+
+async def respuesta_con_latido(unidades, func, *args):
+    """Ejecuta un análisis y devuelve su resultado como JSON. Si tarda más de LATIDO_SEG, envía un espacio
+    cada LATIDO_SEG segundos mientras espera y después el JSON: los espacios iniciales no cambian el JSON,
+    así que el navegador lo lee igual, y la conexión nunca pasa 120 s callada."""
+    async def trabajo():
+        with estimador.trabajo(unidades):
+            return await en_hilo_modelos(func, *args)
+
+    tarea = asyncio.create_task(trabajo())
+    tarea.add_done_callback(lambda t: t.cancelled() or t.exception())  # sin avisos si el cliente se va
+    terminadas, _ = await asyncio.wait({tarea}, timeout=LATIDO_SEG)
+    if terminadas:
+        return JSONResponse(content=tarea.result())  # rápido: como siempre, errores incluidos
+
+    async def cuerpo():
+        # A partir de aquí el código de estado ya es 200: si el análisis falla, se avisa en el propio JSON
+        yield b" "
+        while not (await asyncio.wait({tarea}, timeout=LATIDO_SEG))[0]:
+            yield b" "
+        try:
+            resultado = tarea.result()
+        except Exception:
+            traceback.print_exc()
+            resultado = {"error": "Error interno del servidor"}
+        yield json.dumps(resultado, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    return StreamingResponse(cuerpo(), media_type="application/json")
 
 
 @app.middleware("http")
@@ -228,11 +264,11 @@ async def analyse_document(request: Request):
     texto = data['texto']
     fin = data["intencionalidad"]
     unidades = 0 if globales_en_cache(texto, fin) else unidades_documento(texto)
-    with estimador.trabajo(unidades):
-        comentarios = await en_hilo_modelos(globales, texto, fin)
-    return JSONResponse(content={
-        "comentarios_globales": comentarios
-    })
+    return await respuesta_con_latido(unidades, analizar_documento, texto, fin)
+
+
+def analizar_documento(texto, fin):
+    return {"comentarios_globales": globales(texto, fin)}
 
 @app.post("/analyse_paragraph")
 async def analyse_paragraph(request: Request):
@@ -240,9 +276,7 @@ async def analyse_paragraph(request: Request):
     data = await request.json()
     texto = data['parrafo']
     inicioParrafo = data['start']
-    with estimador.trabajo(unidades_parrafo(texto)):
-        result = await en_hilo_modelos(analizar_parrafo, jev, texto, inicioParrafo)
-    return JSONResponse(content=result)
+    return await respuesta_con_latido(unidades_parrafo(texto), analizar_parrafo, jev, texto, inicioParrafo)
 
 
 # Nos analiza todos los índices para todo el texto
@@ -255,9 +289,7 @@ async def analyse_text(request: Request):
 
 
     unidades = sum(unidades_parrafo(p) for p in dividir_parrafos(texto)) + unidades_documento(texto)
-    with estimador.trabajo(unidades):
-        resultados = await en_hilo_modelos(analizar_texto, texto, fin)
-    return JSONResponse(content=resultados)
+    return await respuesta_con_latido(unidades, analizar_texto, texto, fin)
 
 
 def analizar_texto(texto, fin):
