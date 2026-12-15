@@ -19,12 +19,15 @@ import random
 import re
 import statistics
 import time
+import uuid
 from collections import defaultdict
 from pathlib import Path
 
 import httpx
 
 TEXTO_BASE = (Path(__file__).resolve().parent.parent / "static" / "ejemplo.txt").read_text(encoding="utf-8").strip()
+# Distinto en cada ejecución: si no, una prueba encontraría en la caché del servidor los textos de la anterior
+EJECUCION = uuid.uuid4().hex[:6]
 INTENCION = ["enseñar-explicar"]
 TIMEOUT_SUGERENCIA = 30  # el frontend aborta la petición a los 30 s
 CRITERIOS = ["lexFrec", "tecnicismo", "largas", "extranjerismo", "baul"]
@@ -51,7 +54,7 @@ class Documento:
         self._actualizar()
 
     def _actualizar(self):
-        self.texto = f"Borrador {self.usuario}, versión {self.version}. {TEXTO_BASE}"
+        self.texto = f"Borrador {self.usuario}, versión {self.version}, prueba {EJECUCION}. {TEXTO_BASE}"
         self.parrafos = [p for p in self.texto.split("\n") if p.strip()]
 
     def inicio(self, i):
@@ -185,7 +188,7 @@ async def main():
     pesos = [55, 0, 15] if a.sin_sugerencias else [55, 30, 15]
     if a.solo_texto_completo:
         pesos = [0, 0, 1]
-    print(f"{a.usuarios} usuarios contra {a.url} durante {a.duracion} s "
+    print(f"Prueba {EJECUCION}: {a.usuarios} usuarios contra {a.url} durante {a.duracion} s "
           f"({len(Documento(0).parrafos)} párrafos en el texto, prob. de edición {a.prob_edicion})")
     t0 = time.monotonic()
     fin = t0 + a.duracion
