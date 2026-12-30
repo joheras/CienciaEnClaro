@@ -2,6 +2,8 @@
 <html lang="es">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="CienciaEnClaro señala problemas de claridad en textos de divulgación científica en español y propone cómo mejorarlos.">
     <title>CienciaEnClaro</title>
     <!-- Quill CSS -->
     <link href="https://cdn.quilljs.com/1.3.6/quill.snow.css" rel="stylesheet">
@@ -10,33 +12,50 @@
 
 </head>
 <body>
-<div class="container">
+<!-- Barra superior: marca, documento, intención y análisis -->
+<header class="topbar">
+    <div class="marca" role="img" aria-label="CienciaEnClaro">
+        <svg viewBox="0 0 32 32" width="30" height="30" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8">
+            <ellipse cx="16" cy="16" rx="14" ry="5.4"/>
+            <ellipse cx="16" cy="16" rx="14" ry="5.4" transform="rotate(60 16 16)"/>
+            <ellipse cx="16" cy="16" rx="14" ry="5.4" transform="rotate(120 16 16)"/>
+            <circle cx="16" cy="16" r="3" fill="currentColor" stroke="none"/>
+        </svg>
+        <span class="marca-texto" aria-hidden="true">Ciencia<span>EnClaro</span></span>
+    </div>
 
+    <div class="topbar-grupo" role="group" aria-label="Documento">
+        <button id="newDocumentBtn" class="btn" title="Empezar con una hoja en blanco"><i class="fa-regular fa-file" aria-hidden="true"></i><span>Nuevo</span></button>
+        <button id="loadFileBtn" class="btn" title="Cargar archivo (.docx o .txt)"><i class="fa-solid fa-upload" aria-hidden="true"></i><span>Cargar</span></button>
+        <button id="exampleTextBtn" class="btn" title="Cargar un texto de ejemplo"><i class="fa-solid fa-file-lines" aria-hidden="true"></i><span>Ejemplo</span></button>
+    </div>
+
+    <div class="topbar-grupo" role="group" aria-label="Descargar">
+        <button id="downloadBtn" class="btn" title="Descargar Word" aria-label="Descargar Word"><i class="fa-regular fa-file-word" aria-hidden="true"></i><span>Word</span></button>
+        <button id="downloadPdfBtn" class="btn" title="Descargar PDF" aria-label="Descargar PDF"><i class="fa-regular fa-file-pdf" aria-hidden="true"></i><span>PDF</span></button>
+    </div>
+
+    <div class="topbar-grupo topbar-analisis">
+        <button id="intentionalityConfigBtn" class="btn btn-intencion" title="Elegir la intención del texto"><i class="fa-solid fa-bullseye" aria-hidden="true"></i><span id="intencionActual">Intención</span></button>
+        <button id="feedbackModeBtn" class="mode-btn">Analizar</button>
+    </div>
+</header>
+
+<div class="container">
 
 <!-- Editor con toolbar -->
 <div class="panel center">
     <div id="toolbar">
-    <!-- Formato básico -->
-
-            <!-- NUEVOS BOTONES: Cargar y Descargar -->
         <span class="ql-formats">
-            <button id="newDocumentBtn" title="Hoja en blanco"><i class="fa-regular fa-file"></i></button>
-            <button id="loadFileBtn" title="Cargar archivo"><i class="fa-solid fa-upload"></i></button>
-            <button id="downloadBtn" title="Descargar word">
-                <img src="/static/icon-icons.png" alt="Descargar Word">
-            </button>
-            <button id="downloadPdfBtn" title="Descargar PDF">
-                <img src="/static/icon-icons_pdf.png" alt="Descargar PDF">
-            </button>
-            <button id="exampleTextBtn" title ="Texto de ejemplo"><i class="fa-solid fa-file-lines"></i></button>
-            <span class="toolbar-separator"></span>
+            <button class="ql-undo" title="Deshacer" aria-label="Deshacer"><i class="fa-solid fa-rotate-left"></i></button>
+            <button class="ql-redo" title="Volver a hacer" aria-label="Volver a hacer"><i class="fa-solid fa-rotate-right"></i></button>
         </span>
 
         <span class="ql-formats">
-            <button class="ql-bold" title="Negrita"></button>
-            <button class="ql-italic" title="Cursiva"></button>
-            <button class="ql-underline" title="Subrayado"></button>
-            <button class="ql-strike" title="Tachado"></button>
+            <button class="ql-bold" title="Negrita" aria-label="Negrita"></button>
+            <button class="ql-italic" title="Cursiva" aria-label="Cursiva"></button>
+            <button class="ql-underline" title="Subrayado" aria-label="Subrayado"></button>
+            <button class="ql-strike" title="Tachado" aria-label="Tachado"></button>
         </span>
 
         <!-- Fuente y tamaño -->
@@ -74,45 +93,25 @@
 
         <!-- Listas y alineación -->
         <span class="ql-formats">
-            <button class="ql-list" value="ordered" title="Lista ordenada"></button>
-            <button class="ql-list" value="bullet" title="Lista no ordenada"></button>
-            <button class="ql-align" value="" title="Alinear a izquierda"></button>
-            <button class="ql-align" value="center" title="Centrar texto"></button>
-            <button class="ql-align" value="right" title="Alinear a derecha"></button>
-            <button class="ql-align" value="justify" title="Texto justificado"></button>
+            <button class="ql-list" value="ordered" title="Lista ordenada" aria-label="Lista ordenada"></button>
+            <button class="ql-list" value="bullet" title="Lista no ordenada" aria-label="Lista no ordenada"></button>
+            <button class="ql-align" value="" title="Alinear a izquierda" aria-label="Alinear a izquierda"></button>
+            <button class="ql-align" value="center" title="Centrar texto" aria-label="Centrar texto"></button>
+            <button class="ql-align" value="right" title="Alinear a derecha" aria-label="Alinear a derecha"></button>
+            <button class="ql-align" value="justify" title="Texto justificado" aria-label="Texto justificado"></button>
           </span>
 
         <!-- Links, imágenes y videos -->
         <span class="ql-formats">
-            <button class="ql-link" title="Añadir hiperenlace"></button>
-            <button class="ql-image" title="Añadir imagen"></button>
-            <button class="ql-video" title="Añadir vídeo"></button>
+            <button class="ql-link" title="Añadir hiperenlace" aria-label="Añadir hiperenlace"></button>
+            <button class="ql-image" title="Añadir imagen" aria-label="Añadir imagen"></button>
+            <button class="ql-video" title="Añadir vídeo" aria-label="Añadir vídeo"></button>
           </span>
 
 
-        <!-- Deshacer / Rehacer -->
         <span class="ql-formats">
-            <button class="ql-undo" title="Deshacer"><i class="fa-solid fa-rotate-left"></i></button>
-            <button class="ql-redo" title="Volver a hacer"><i class="fa-solid fa-rotate-right"></i></button>
-            <span class="toolbar-separator"></span>
+            <button id="generateTableBtn" class="texto-btn" title="Convertir en tabla el texto seleccionado"><i class="fa-solid fa-table" aria-hidden="true"></i> Tabla</button>
         </span>
-
-        <!-- Swtich editar -->
-        <!--
-        <span class="edit-switch">
-            <label class="switch">
-                <input type="checkbox" id="editToggle" checked>
-                <span class="slider"></span>
-            </label>
-            <span id="editLabel">Editar</span>
-        </span>
--->
-        <span class="ql-formats">
-            <button id="intentionalityConfigBtn" class="toolbar-btn" title="Configuración intencionalidad"><i class="fa-solid fa-gear"></i></button>
-            <button id="generateTableBtn" class="toolbar-btn" title="Generar tabla"><i class="fa-solid fa-table"></i></button>
-        </span>
-
-
     </div>
     <input type="file" id="fileInput" accept=".txt, .docx" style="display:none">
     <div class="editor-wrapper">
@@ -120,60 +119,48 @@
       <div id="editor"></div>
       <div id="spellcheckOverlay"></div>
     </div>
-</div>
-
-<div id="intentionalityModal" class="modal">
-    <div class="modal-content">
-        <h3>¿Cuál es la intención del texto?</h3>
-
-        <div id="intentionalityOptions"></div>
-        <div class="intenonality-actions">
-            <button id="cancelIntentionalityBtn" class="generate-btn">Cancelar</button>
-            <button id="saveIntentionalityBtn" class="generate-btn">Guardar</button>
-            <button id="saveAndAnalyzeIntentionalityBtn" class="generate-btn">Guardar y analizar</button>
-        </div>
+    <div id="leyendaSubrayados">
+        <span><span class="muestra-subrayado spell-ortografia" aria-hidden="true"></span> Ortografía (rojo)</span>
+        <span><span class="muestra-subrayado spell-puntuacion" aria-hidden="true"></span> Puntuación (azul)</span>
     </div>
 </div>
+
 <div id="panelResizer"></div>
 <!-- Panel de comentarios -->
 <div class="leftPanel">
-    <!-- Imagen logo -->
-    <div id="logoContainer">
-        <img id="panelLogo" src="/static/logo.png" alt="Logo">
-    </div>
     <div id="commentsPanel">
-        <div id="modeButtons">
-            <!--  <button id="writeModeBtn" class="mode-btn active">Editar</button> -->
-            <button id="feedbackModeBtn" class="mode-btn">Analizar</button>
-            <!--<button id = "analysisModeBtn" class ="mode-btn">Estadísticas</button> -->
+        <!-- Primeros pasos: se oculta en cuanto hay un análisis -->
+        <div id="ayudaInicial">
+            <h2>Cómo empezar</h2>
+            <ol>
+                <li>Escribe o pega tu texto, o pulsa <strong>Cargar</strong>. Para probar, pulsa <strong>Ejemplo</strong>.</li>
+                <li>Elige la <strong>intención</strong> del texto y pulsa <strong>Analizar</strong>.</li>
+                <li>Abre cada comentario para ver qué puedes mejorar y dónde está en el texto.</li>
+            </ol>
         </div>
+        <div class="panel-cabecera">
+            <h2>Comentarios</h2>
+            <div class="highlight-switch-block">
+                <label id="resaltarLabel" for="toggleHighlight">Resaltar en el texto</label>
+                <label class="switch">
+                    <input type="checkbox" id="toggleHighlight" aria-labelledby="resaltarLabel" checked>
+                    <span class="slider"></span>
+                </label>
+            </div>
+        </div>
+        <!-- Categorías con su número de comentarios: hacen de filtro por tipo -->
+        <div id="categorias" role="group" aria-label="Filtrar por categoría"></div>
         <div id="filtersRow">
-      <!-- <label for="filterType">Comentarios. Filtro por tipo:</label> -->
+            <!-- Lo manejan los botones de #categorias -->
             <div id="filterContainer">
                 <label for="filterType">Filtro:</label>
                 <select id="filterType"></select>
             </div>
-            <!--- otro filtro para filtrar por párrafos --->
             <div id="filterText">
                 <label id="filterParagraphLabel" for="filterParagraph">Párrafo:</label>
                 <select id="filterParagraph"></select>
             </div>
         </div>
-        <!-- Botones personalizados con iconos -->
-        <span class="ql-formats">
-            <!--<button id="paragraphBtn" class="ql-paragraph" title="Analizar párrafo"> Analizar párrafo</button>
-            <button id="addCommentFirst10Btn" class="ql-comment10" title="Analizar texto"> Analizar texto</button>-->
-
-            </span>
-        <div class="ql-formats highlight-switch-block">
-           <label class="switch">
-                <input type="checkbox" id="toggleHighlight" checked>
-                <span class="slider"></span>
-            </label>
-            <span id="resaltarLabel">Resaltar comentarios</span>
-
-        </div>
-        <!-- Botón recalcular -->
         <div id="result"></div>
         <button id="recalculateBtn">Recalcular comentarios</button>
         <div id="commentsList"></div>
@@ -181,31 +168,46 @@
         <button id="generateSuggestionBtn" class="generate-btn">Generar sugerencia</button>
 
         <!-- Análisis -->
-         <div id="analysisContainer"> Análisis del texto </div>
-        <button id="analyzeBtn" class="ql-analyze" title="Resumen texto"><i class="fa-solid fa-rotate"></i></button>
+        <div id="analysisContainer"> Análisis del texto </div>
+        <button id="analyzeBtn" class="ql-analyze" title="Resumen texto" aria-label="Resumen texto"><i class="fa-solid fa-rotate" aria-hidden="true"></i></button>
+    </div>
+</div>
+</div>
+
+<div id="intentionalityModal" class="modal">
+    <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="intentionalityTitle" tabindex="-1">
+        <h3 id="intentionalityTitle">¿Cuál es la intención del texto?</h3>
+        <p class="modal-ayuda">Puedes marcar varias. El análisis valora si el texto se ajusta a ellas.</p>
+
+        <div id="intentionalityOptions"></div>
+        <div class="intentionality-actions">
+            <button id="cancelIntentionalityBtn" class="generate-btn btn-secundario">Cancelar</button>
+            <button id="saveIntentionalityBtn" class="generate-btn btn-secundario">Guardar</button>
+            <button id="saveAndAnalyzeIntentionalityBtn" class="generate-btn">Guardar y analizar</button>
+        </div>
     </div>
 </div>
 
 <!-- Overlay de carga -->
 <div id="analysisOverlay">
     <div id="progressContainer">
-        <div class="progressWrapper">
+        <div class="progressWrapper" role="progressbar" aria-label="Progreso del análisis" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
             <div id="progressBar"> </div>
         </div>
 
         <div id="progressText"> 0% </div>
         <div id="waitEstimate"></div>
 
-        <div class="loadingContent">
-            <i class="fa-solid fa-spinner fa-spin"></i>
+        <div class="loadingContent" role="status" aria-live="polite">
+            <i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>
             <span id="loadingMessage">En proceso...</span>
         </div>
     </div>
 </div>
 
     <div id="suggestionOverlay">
-    <div class="loadingContent">
-        <i class="fa-solid fa-spinner fa-spin"></i>
+    <div class="loadingContent" role="status" aria-live="polite">
+        <i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>
         <span>Generando sugerencia...</span>
 </div>
     </div>
@@ -231,10 +233,10 @@
 
     <!-- popup para la sugerencia del párrafo -->
     <div id="suggestionModal" class="modal">
-        <div class="suggestion-modal-content">
+        <div class="suggestion-modal-content" role="dialog" aria-modal="true" aria-labelledby="suggestionTitle suggestionCriterion" tabindex="-1">
             <div class="modal-header">
-                <h2>Generar sugerencia</h2>
-                    <h2 id="suggestionCriterion"></h2>
+                <h2 id="suggestionTitle">Sugerencia</h2>
+                <span id="suggestionCriterion"></span>
             </div>
             <div class="modal-body">
                 <div class="panel">
@@ -243,33 +245,28 @@
                 </div>
                 <div class="panel">
                     <h3>Sugerencia</h3>
-                    <div id="suggestedText" class="suggestion-text"></div>
+                    <div id="suggestedText" class="suggestion-text" aria-live="polite"></div>
                 </div>
             </div>
             <div class="modal-footer">
-                <button id="closeModalBtn">Cerrar</button>
-                <button id="newSuggestionBtn">Generar otra sugerencia</button>
-                <button id="useSuggestionBtn">Usar sugerencia</button>
+                <button id="closeModalBtn" class="generate-btn btn-secundario">Cerrar</button>
+                <button id="newSuggestionBtn" class="generate-btn btn-secundario">Generar otra sugerencia</button>
+                <button id="useSuggestionBtn" class="generate-btn">Usar sugerencia</button>
             </div>
         </div>
     </div>
-</div>
 
 <div id="tableLoadingOverlay">
-    <div class="loadingContent">
-        <div class="spinner"></div>
+    <div class="loadingContent" role="status" aria-live="polite">
+        <div class="spinner" aria-hidden="true"></div>
         <p>Generando tabla...</p>
     </div>
 </div>
 
 <!-- Quill JS -->
-<script src="https://unpkg.com/docx@8.5.0/build/index.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.5/FileSaver.min.js"></script>
-<script src="https://unpkg.com/html-docx-js/dist/html-docx.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
-<script src="https://unpkg.com/docx@8.5.0/build/index.umd.js"></script>
-<script src="https://unpkg.com/mammoth/mammoth.browser.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/jspdf@3.0.1/dist/jspdf.umd.min.js"></script>
+<script src="https://unpkg.com/html-docx-js@0.3.1/dist/html-docx.js"></script>
+<script src="https://unpkg.com/mammoth@1.13.1/mammoth.browser.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
 <script src="https://cdn.quilljs.com/1.3.6/quill.js"></script>
 <script src="https://unpkg.com/quill-image-resize-module@3.0.0/image-resize.min.js"></script>

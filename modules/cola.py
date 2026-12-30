@@ -38,9 +38,11 @@ class EstimadorEspera:
 
     @contextmanager
     def trabajo(self, unidades):
+        # Con 0 unidades el resultado sale de la caché (o de un cálculo que ya cuenta otra petición): no ocupa la GPU
+        gpu = 1 if unidades > 0 else 0
         with self._lock:
             inicio = self._avanzar()
-            self.en_curso += 1
+            self.en_curso += gpu
             area_inicio = self._area
         ok = False
         try:
@@ -49,7 +51,7 @@ class EstimadorEspera:
         finally:
             with self._lock:
                 fin = self._avanzar()
-                self.en_curso -= 1
+                self.en_curso -= gpu
                 duracion = fin - inicio
                 if ok and unidades > 0 and duracion > 0:
                     concurrencia = max(1.0, (self._area - area_inicio) / duracion)

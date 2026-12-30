@@ -7,12 +7,23 @@ import json
 from json_repair import repair_json
 import dspy
 import re
+import time
+from html import escape
+from html.parser import HTMLParser
+from itertools import groupby
+
+from dspy.utils.exceptions import AdapterParseError
+
+from modules.models import ErrorOllama, MODELO_OLLAMA, url_ollama
 
 #lm = dspy.LM('ollama_chat/gemma4:12b', api_base='http://localhost:11434', think=False) #Grande
 #lm = dspy.LM('ollama_chat/gemma4:12b', api_base='http://ollama:11434',think=False) #Grande
 
 #lm = dspy.LM("ollama_chat/gemma4:e4b", api_base='http://localhost:11434', think=False)
-lm = dspy.LM("ollama_chat/gemma4:e4b", api_base='http://ollama:11434', think=False)
+# El proxy corta a los 120 s: la tabla tiene que fallar antes, y sin reintentos que sumen más tiempo
+PLAZO_TABLA_SEG = 100
+lm = dspy.LM(f"ollama_chat/{MODELO_OLLAMA}", api_base=url_ollama("http://ollama:11434"), think=False,
+             timeout=PLAZO_TABLA_SEG, num_retries=0)
 
 dspy.configure(lm=lm)
 
@@ -399,6 +410,109 @@ evaluador_palabras = dspy.Predict(EvaluarPalabras)
 
 #    return datos
 
+# Abreviaturas que siempre van seguidas de algo: su punto nunca cierra la oración
+_ABREVIATURAS = set("""dr dra dres dras sr sra sres sras srta dña prof profa ing lic arq excmo excma ilmo ilma mons gral cnel
+    sto sta avda av ctra pza dpto depto pág págs pp vol vols núm núms art arts cap caps fig figs ed eds coord coords
+    trad cf cfr vs tel tfno ej""".split())
+# Abreviaturas que también pueden ir al final: su punto cierra la oración si después empieza otra
+_ABREVIATURAS_FINALES = set("""etc ud uds vd vds aprox cía ltda inc jr máx mín ca ss sig sigs vv sp spp subsp var vid""".split())
+# Palabras que suelen llevar detrás una letra suelta que no es una inicial («la vitamina C. Después...»)
+_ANTES_DE_LETRA = set("""vitamina vitaminas hepatitis gripe influenza virus plan tipo tipos grupo grupos clase clases punto puntos letra
+    letras caso opción apartado anexo serie fase linfocito linfocitos célula células proteína proteínas factor eje variable
+    cepa categoría zona sección parte bloque nivel cromosoma cromosomas rayos gen genes siglo modelo equipo muestra planta
+    vector conjunto""".split())
+# Palabras que suelen empezar oración y que no son un apellido («el plan B. Luego...»)
+_INICIOS_ORACION = set("""el la los las lo un una unos unas este esta estos estas esto ese esa esos esas eso aquel aquella
+    su sus se es son fue en de del con por para sin sobre entre desde hasta según como cuando donde si no ni y o pero
+    aunque porque pues así también tampoco además luego después entonces antes ahora hoy ayer sin embargo cada todo todos
+    todas algunos algunas muchos muchas otro otra otros otras él ella ellos ellas nos hay ya al a tras durante mientras
+    cuanto quien qué cómo finalmente""".split())
+_PATRON_DIRECCION = re.compile(
+    r'(?:https?://|www\.)[^\s<>«»]+'
+    r'|[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63})+'
+    r'|(?<![\w-])[\w-]{1,63}(?:\.[\w-]{1,63}){0,5}\.(?:com|org|net|edu|gov|gob|es|eu|info|io|mx|ar|cl|co|pe|uy)\b(?:/[^\s<>«»]*)?'
+)
+_PATRON_FINAL = re.compile(r'[.!?]+')
+_PATRON_ALFANUMERICO = re.compile(r'[^\W_]')
+_PATRON_CIERRE = re.compile(r'[)\]»”’]*(?:["\'](?=[\s)\]»”’.,;:]|$))?[)\]»”’]*')
+
+
+def _empieza_oracion(resto):
+    """Indica si lo que sigue a un punto (resto) parece el principio de otra oración."""
+    resto = resto.lstrip().lstrip('«“‘"\'')
+    return not resto or resto[0].isupper() or resto[0] in "¿¡—–-"
+
+
+def _punto_final(linea, pos, fin):
+    """Indica si el punto de linea[pos] cierra la oración. El texto siguiente empieza en fin, tras los signos de cierre."""
+    siguiente = linea[pos + 1:pos + 2]
+    anterior = linea[pos - 1:pos]
+
+    # Decimales y millares (3.14, 1.000), «n.º», «etc., », nombres de archivo («datos.txt»)
+    if siguiente.isdigit() and (anterior.isdigit() or not anterior.strip()):
+        return False
+    if siguiente and (siguiente in ",;:ºª" or siguiente.islower()):
+        return False
+
+    previo = linea[max(0, pos - 60):pos]
+    resto = linea[fin:fin + 60]
+    palabra = re.search(r'[^\W\d_]+$', previo)
+    if not palabra:
+        return True
+    previo = previo[:palabra.start()]
+    palabra = palabra.group()
+    minuscula = palabra.lower()
+
+    if len(palabra) > 1:
+        # Plurales de siglas: «EE. UU.», «JJ. OO.»
+        if re.fullmatch(r'([A-Z])\1', palabra):
+            if re.match(r'\s*([A-Z])\1\.', resto):
+                return False
+            if re.search(r'\b([A-Z])\1\.\s*$', previo):
+                return _empieza_oracion(resto)
+        if palabra.isupper():
+            return True
+        if minuscula in _ABREVIATURAS:
+            return not resto.strip()
+        if minuscula == "etc":
+            return not resto.lstrip()[:1].islower()
+        if minuscula in _ABREVIATURAS_FINALES or (minuscula == "al" and re.search(r'\bet\s+$', previo)):
+            return _empieza_oracion(resto)
+        return True
+
+    # A partir de aquí, letras sueltas. Con un número o un símbolo delante son unidades («20 °C.»)
+    if not re.search(r'(?:^|[\s(\[«“"\']|\.-?)$', previo) or re.search(r'\d\s*$', previo):
+        return palabra.isupper() or _empieza_oracion(resto)
+
+    if palabra.islower():
+        # «p. ej.», «a. C.», «p. 23», «s. XX»
+        if re.match(r'\s*C\.', resto) and minuscula in "ad":
+            return False
+        if minuscula == "s" and re.match(r'\s*[IVX]+\b', resto):
+            return False
+        return _empieza_oracion(resto)
+
+    # Iniciales: «J. Pérez», «J.M. Pérez», «J.-P. Sartre», «E. coli», «Pérez, J. (2020)»
+    if siguiente.isalpha() or siguiente == "-":
+        return False
+    if re.match(r'\s*(?:&|\(\d{4})', resto) or resto.lstrip()[:1].islower():
+        return False
+    if not resto.lstrip()[:1].isalpha():
+        return True
+    if re.search(r'\b[ad]\.\s*$', previo) and palabra == "C":
+        return True
+    if re.search(r'(?:\b[^\W\d_]\.){2,}$', previo):  # Siglas con puntos: «O.N.U.»
+        return True
+    palabra_previa = re.search(r'([^\W\d_]+)\s+$', previo)
+    if palabra_previa:
+        palabra_previa = palabra_previa.group(1)
+        if palabra_previa.lower() in _ANTES_DE_LETRA:
+            return True
+        if palabra in "IVX" and palabra_previa[0].isupper():  # «Carlos V.»
+            return True
+    return re.match(r'\s*([^\W\d_]+)', resto).group(1).lower() in _INICIOS_ORACION
+
+
 def separar_oraciones(texto):
     """
         Separa el texto en oraciones conservando el índice de inicio de cada una dentro del texto original.
@@ -410,21 +524,44 @@ def separar_oraciones(texto):
          ]
          """
 
-    oraciones = []  # Busca final de oración seguido de espacio o final de texto.
-    patron = re.compile(
-        r'[^.!?\n]+[.!?]+|[^\n]+(?=\n|$)',
-        re.DOTALL
-    )
-    for match in patron.finditer(texto):
-        oracion = match.group().strip()
-        if not oracion:
-            continue
-            # Como strip() puede eliminar espacios iniciales, buscamos la posición real de la oración dentro del match.
-        inicio = match.start() + len(match.group()) - len(match.group().lstrip())
-        oraciones.append({
-            "oracion": oracion,
-            "inicio": inicio
-        })
+    oraciones = []
+
+    def guardar(inicio, fin):
+        trozo = texto[inicio:fin]
+        oracion = trozo.strip()
+        if oracion:
+            # Como strip() puede eliminar espacios iniciales, calculamos la posición real de la oración.
+            oraciones.append({
+                "oracion": oracion,
+                "inicio": inicio + len(trozo) - len(trozo.lstrip())
+            })
+
+    inicio_linea = 0
+    for linea in texto.split("\n"):  # Los saltos de línea siempre separan
+        # Los puntos de una dirección web o de correo no separan, salvo el que la cierra
+        en_direccion = {
+            i for m in _PATRON_DIRECCION.finditer(linea)
+            for i in range(m.start(), m.start() + len(m.group().rstrip('.,;:!?)]»”"\'')))
+        }
+        inicio = 0
+        for signo in _PATRON_FINAL.finditer(linea):
+            pos = signo.start()
+            if pos in en_direccion:
+                continue
+            # Unos puntos suspensivos iniciales («...y entonces») pertenecen a la oración que empieza
+            if not _PATRON_ALFANUMERICO.search(linea, inicio, pos):
+                continue
+            # Omisiones: «[...]» y «(...)»
+            if linea[pos - 1] in "([" and linea[signo.end():signo.end() + 1] in (")", "]"):
+                continue
+            # Las comillas y los paréntesis de cierre se quedan con la oración que cierran
+            fin = _PATRON_CIERRE.match(linea, signo.end()).end()
+            if signo.group() == "." and not _punto_final(linea, pos, fin):
+                continue
+            guardar(inicio_linea + inicio, inicio_linea + fin)
+            inicio = fin
+        guardar(inicio_linea + inicio, inicio_linea + len(linea))
+        inicio_linea += len(linea) + 1
     return oraciones
 
 def ev_sentences(texto, aspectos_seleccionados=None, aspectos_parrafo_seleccionados=None):
@@ -723,23 +860,136 @@ class GenerarTablaHTML(dspy.Signature):
 generador_tabla = dspy.Predict(GenerarTablaHTML)
 
 
-def generar_tabla_html(texto):
-    resultado = generador_tabla(texto=texto)
+def pedir_tabla(texto):
+    """Pide la tabla al modelo sin pasar de PLAZO_TABLA_SEG en total. dspy, ante cualquier fallo (también si
+    se agota el tiempo), repite la petición en formato JSON hasta dos veces: aquí solo se repite si el modelo
+    ha respondido con un formato que no se entiende, y con el tiempo que quede."""
+    limite = time.monotonic() + PLAZO_TABLA_SEG
+    try:
+        with dspy.context(adapter=dspy.ChatAdapter(use_json_adapter_fallback=False)):
+            return generador_tabla(texto=texto)
+    except AdapterParseError:
+        restante = limite - time.monotonic()
+        if restante < 10:
+            raise
+        with dspy.context(adapter=dspy.JSONAdapter()):
+            return generador_tabla(texto=texto, config={"timeout": restante / 2})
 
-    posible = str(resultado.es_posible).strip().lower() == "true"
 
-    html = resultado.tabla_html.strip()
-    caption = resultado.caption.strip()
+class LectorTabla(HTMLParser):
+    """Extrae filas, celdas y título de la tabla que escribe el modelo. Lo que no reconoce (otras etiquetas,
+    atributos, texto fuera de las celdas) se descarta, así que a la página no llega nada que ejecute código."""
 
-    # Eliminar posibles bloques markdown
-    if html.startswith("```"):
-        html = html.replace("```html", "").replace("```", "").strip()
+    SECCIONES = ("thead", "tbody", "tfoot")
 
-    if posible:
-        html = html.replace(
-            "<table>",
-            f"<table>\n<caption>{caption}</caption>", 1
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.filas = []        # [(sección, [celda, ...]), ...]
+        self.titulo = []
+        self._seccion = "tbody"
+        self._fila = None
+        self._texto = None     # lista donde se acumula el texto: la celda abierta, el título o ninguna
+        self._ignorado = None  # script o style abierto
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self._ignorado = tag
+        elif tag in self.SECCIONES:
+            self._cerrar_fila()
+            self._seccion = tag
+        elif tag == "tr":
+            self._cerrar_fila()
+            self._abrir_fila()
+        elif tag in ("th", "td"):
+            if self._fila is None:
+                self._abrir_fila()
+            celda = {"tag": tag, "attrs": self._combinadas(attrs), "texto": []}
+            self._fila.append(celda)
+            self._texto = celda["texto"]
+        elif tag == "caption":
+            self._cerrar_fila()
+            self._texto = self.titulo
+        elif tag in ("br", "p", "div", "li") and self._texto is not None:
+            self._texto.append(" ")
+
+    def handle_endtag(self, tag):
+        if tag == self._ignorado:
+            self._ignorado = None
+        elif tag in ("th", "td", "caption"):
+            self._texto = None
+        elif tag in ("tr", "table") or tag in self.SECCIONES:
+            self._cerrar_fila()
+            if tag != "tr":
+                self._seccion = "tbody"
+
+    def handle_data(self, data):
+        if self._texto is not None and self._ignorado is None:
+            self._texto.append(data)
+
+    def _abrir_fila(self):
+        self._fila = []
+        self.filas.append((self._seccion, self._fila))
+
+    def _cerrar_fila(self):
+        self._fila = self._texto = None
+
+    @staticmethod
+    def _combinadas(attrs):
+        """Solo colspan y rowspan, y solo con un número razonable."""
+        return "".join(
+            f' {nombre}="{valor}"' for nombre, valor in dict(attrs).items()
+            if nombre in ("colspan", "rowspan") and re.fullmatch(r"[1-9][0-9]{0,2}", valor or "")
         )
+
+
+def _limpiar_texto(partes):
+    return " ".join("".join(partes).split())
+
+
+def sanear_tabla(html, caption):
+    """Reconstruye la tabla del modelo solo con las etiquetas permitidas. Devuelve (html, título), o
+    (None, None) si no hay ninguna celda con texto."""
+    lector = LectorTabla()
+    lector.feed(html or "")
+    lector.close()
+
+    filas = [
+        (seccion, [(c["tag"], c["attrs"], _limpiar_texto(c["texto"])) for c in celdas])
+        for seccion, celdas in lector.filas if celdas
+    ]
+    if not any(texto for _, celdas in filas for _, _, texto in celdas):
+        return None, None
+
+    caption = _limpiar_texto([caption or ""]) or _limpiar_texto(lector.titulo)
+    partes = ["<table>"]
+    if caption:
+        partes.append(f"<caption>{escape(caption)}</caption>")
+    for seccion, grupo in groupby(filas, key=lambda fila: fila[0]):
+        partes.append(f"<{seccion}>")
+        for _, celdas in grupo:
+            partes.append("<tr>" + "".join(
+                f"<{tag}{attrs}>{escape(texto)}</{tag}>" for tag, attrs, texto in celdas) + "</tr>")
+        partes.append(f"</{seccion}>")
+    partes.append("</table>")
+    return "\n".join(partes), caption
+
+
+def es_afirmativo(respuesta):
+    """El modelo no siempre responde un True limpio: también «True.», «**True**» o «Sí»."""
+    return re.match(r"\W*(true\b|(sí|si|yes|verdadero)\W*$)", str(respuesta), re.IGNORECASE) is not None
+
+
+def generar_tabla_html(texto):
+    try:
+        resultado = pedir_tabla(texto)
+    except Exception as e:  # litellm y dspy lanzan excepciones de muchos tipos según el fallo
+        raise ErrorOllama(f"{type(e).__name__}: {e}") from e
+
+    html = None
+    if es_afirmativo(resultado.es_posible):
+        html, caption = sanear_tabla(resultado.tabla_html, resultado.caption)
+
+    if html:
         return {
             "success": True,
             "html": html,

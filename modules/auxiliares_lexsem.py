@@ -20,7 +20,7 @@ tecnicismos = set(["armónico fundamental", "audimetría", "audímetro", "audiof
                    "antropopiteco", "australopiteco", "covada", "cromañón", "cromañona", "endogamia", "ergología", "ergológico", "ergológica", "etnocéntrico", "etnocéntrica", "etnocentrismo", "exogamia", "exogámico", "exogámica", "exógamo", "exógama", "homínido", "homínida", "matrilineal", "monogenismo", "monogenista",
                    "neandertal", "nomadismo", "patrilineal", "pitecántropo", "poligenismo", "poligenista", "prehomínido", "prehomínida", "tipología",
                    "crisocola", "excavación", "exciso", "excisa", "incisa", "monoansado", "monoansada", "ortostato", "prótomo", "ritón", "tell", "vaciado", "vaciada",
-                   "árula", "biansado", "biansada", "bifaz", "calamistro", "cálato", "cálceo", "calcídico", "canistro", "canope", "capistro", "ceriolario", "cerógrafo", "ceroma", "ciborio", "cimba", "cista", "compluvio", "crátera"
+                   "árula", "biansado", "biansada", "bifaz", "calamistro", "cálato", "cálceo", "calcídico", "canistro", "canope", "capistro", "ceriolario", "cerógrafo", "ceroma", "ciborio", "cimba", "cista", "compluvio", "crátera",
                    "ablación", "abortar", "abrasión", "absceso", "abstergente", "absterger", "abstersión", "abstersivo", "abstersiva", "acacia", "acantocitosis", "accesión", "acceso", "acidemia", "hialurónico", "acidosis", "aciduria", "acinesia", "aclaramiento",
                    ""])
 
@@ -81,17 +81,22 @@ SUFIJOS_NOMINALIZACION = (
     # Deadjetivales
     "dad", "tad", "ez", "eza", "ura", "encia", "ancia"
 )
+# Alguna palabra del texto termina en uno de los sufijos
+PATRON_NOMINALIZACION = re.compile(r"(?:" + "|".join(SUFIJOS_NOMINALIZACION) + r")(?![^\W\d_])")
+
 def nominalizada(palabra):
-    doc = nlp(palabra)
-    nominalizaciones = []
+    """Dada una palabra, devuelve True si es un sustantivo con un sufijo de nominalización."""
+    minuscula = palabra.lower()
+    # Se filtra antes por sufijo porque analizar con spaCy es mucho más lento
+    if not PATRON_NOMINALIZACION.search(minuscula):
+        return False
+    # Con mayúscula, «-ez» suele ser un apellido (Pérez, Velázquez)
+    if palabra[:1].isupper() and minuscula.endswith("ez"):
+        return False
 
-    for token in doc:
-        if token.pos_ == "NOUN":
-            palabra = token.text.lower()
-            if palabra.endswith(SUFIJOS_NOMINALIZACION):
-                nominalizaciones.append(token.text)
-
-    return palabra in nominalizaciones
+    # En minúsculas, porque spaCy toma «Contaminación» por un nombre propio. Si hay varios sustantivos, decide el último
+    sustantivos = [token.text for token in nlp(minuscula) if token.pos_ == "NOUN"]
+    return bool(sustantivos) and sustantivos[-1].endswith(SUFIJOS_NOMINALIZACION)
 
 def largas(palabra):
     numSilabas = textstat.syllable_count(palabra, lang="es")

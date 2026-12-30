@@ -1,5 +1,6 @@
 from modules.auxiliares_pragdisc import *
 import nltk
+import re
 
 def falta_conectores(texto):
     frases = nltk.sent_tokenize(texto, language="spanish")
@@ -14,7 +15,13 @@ def conectores_repe(texto):
 
     return any(cantidad > 1 for cantidad in conectores.values())
 
+# Signos que cierran la oración justo después del conector («Vino Ana y Luis además.»)
+PUNTUACION_FINAL = re.compile(r"[)\]»”\"']*[.!?…;]")
+
 def conectores_punt(texto):
+    """Dada una oración, devuelve False si los conectores están bien puntuados.
+    En caso contrario, devuelve True, la posición y el conector del primer fallo.
+    Si varios conectores fallan en la misma posición, se devuelve el más largo."""
     texto_min = texto.lower()
 
     conectores_dos_puntos = ["por ejemplo"]
@@ -26,6 +33,8 @@ def conectores_punt(texto):
         "en contraposición a",
         "al revés que"
     }
+
+    fallos = []
 
     for conector in conect:
         conector_min = conector.lower()
@@ -42,7 +51,7 @@ def conectores_punt(texto):
                 fin == len(texto) or not texto[fin].isalnum()
             )
 
-            if antes_ok and despues_ok:
+            if antes_ok and despues_ok and not PUNTUACION_FINAL.match(texto, fin):
 
                 inicio_oracion = (
                         pos ==0
@@ -51,38 +60,35 @@ def conectores_punt(texto):
                         or texto_min[:pos].endswith("(")
                 )
 
-                if inicio_oracion:
+                tras_coma = texto_min[:pos].endswith(", ")
 
-                    if texto[fin:].startswith(", "):
-                        pass
+                if inicio_oracion or tras_coma:
+
+                    if texto[fin:].startswith(", " if inicio_oracion else ","):
+                        correcto = True
                     elif (conector_min in conectores_dos_puntos and texto[fin:].startswith(":")):
-                        pass
+                        correcto = True
                     elif conector_min in conectores_con_complemento:
-                        siguiente_coma = texto.find(",", fin)
-                        if siguiente_coma == -1:
-                            return True, pos, conector_min
+                        # La coma va detrás del complemento
+                        correcto = texto.find(",", fin) != -1
                     else:
-                        return True, pos, conector_min
-
-                elif texto_min[:pos].endswith(", "):
-
-                    if texto[fin:].startswith(","):
-                        pass
-                    elif (conector_min in conectores_dos_puntos and texto[fin:].startswith(":")):
-                        pass
-                    elif conector_min in conectores_con_complemento:
-                        siguiente_coma = texto.find(",", fin)
-
-                        if siguiente_coma == -1:
-                            return True, pos, conector_min
-
-                    else:
-                        return True, pos, conector_min
+                        correcto = False
 
                 else:
-                    if not texto[fin:].startswith(", "):
-                        return True, pos, conector_min
+                    # A mitad de oración, los conectores con complemento no necesitan coma
+                    correcto = (
+                        conector_min in conectores_con_complemento
+                        or texto[fin:].startswith(", ")
+                    )
+
+                if not correcto:
+                    fallos.append((pos, conector_min))
+                    break  # Los siguientes del mismo conector están más adelante
 
             pos = texto_min.find(conector_min, pos + 1)
 
-    return False
+    if not fallos:
+        return False
+
+    pos, conector_min = min(fallos, key=lambda fallo: (fallo[0], -len(fallo[1])))
+    return True, pos, conector_min

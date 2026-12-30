@@ -13,7 +13,7 @@ def longitud_parrafo(texto):
         return 0
     else:
         # Si el párrafo no está vacío lo partimos en frases
-        frases = nltk.sent_tokenize(texto)
+        frases = nltk.sent_tokenize(texto, language="spanish")
         return len(frases)  # Devolvemos el número de frases que tiene
 
 

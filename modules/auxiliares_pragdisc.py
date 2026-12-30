@@ -17,7 +17,7 @@ conectores_resultado = ["como consecuencia", "por lo consiguiente", "por lo mism
                         "por ende", "por tal motivo", "en concordancia", "como resultado", "por lo cual"]
 conectores_comparacion = ["de modo similar", "de igual forma", "de igual manera", "de igual modo", "de igual situación"]
 conectores_conclusion = ["en definitiva", "resumiendo", "resumiendo lo planteado", "para terminar", "concretizando", "en definitiva",
-                         "en resumen", "englobando", "en conclusión", "por úlitmo", "en síntesis", "finalizando", "en todo caso"]
+                         "en resumen", "englobando", "en conclusión", "por último", "en síntesis", "finalizando", "en todo caso"]
 conect = set(conectores_cronologicos + conectores_agrupadores + conectores_opositores + conectores_ejemplificantes + conectores_parafraseadores + conectores_resultado
 +conectores_comparacion + conectores_conclusion)
 

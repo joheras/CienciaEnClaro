@@ -33,7 +33,10 @@ from modeling_openjev import ENT, OpenJevCrossEncoder
 
 RUBRIC_MARK = "\nAllowed answers and rubric: "
 TEMPLATE = 'The answer to "{instr}" is {label}: {crit}'
-WINDOW_CHARS = 24_000  # one window fits the 8k-token encoder; longer states are scored window by window
+# modeling_openjev.py cuts every pair at 4096 tokens and the question goes at the end, so a window that is too
+# long loses the question. 11,000 characters of Spanish text take well under 4096 tokens and leave room for it;
+# longer states are scored window by window.
+WINDOW_CHARS = 11_000
 
 
 class Collator:

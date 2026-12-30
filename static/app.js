@@ -36,6 +36,12 @@ let selectedComment = null;
 
 let spellcheckTimeout = null;
 let suggestionInfoShown = false;
+let spellcheckMatches = [];
+
+let analisisEnCurso = false; // Para no lanzar dos análisis a la vez
+let analysisController = null; // Permite cancelar las peticiones del análisis en curso
+let suggestionController = null; // Petición de sugerencia que está esperando el modal
+let sugerenciaActual = ""; // Sugerencia que se está mostrando en el modal, ya limpia
 
 function scheduleSpellcheck() {
     clearTimeout(spellcheckTimeout);
@@ -105,11 +111,66 @@ Quill.register(AppUnderline, true);
 
 const BlockEmbed = Quill.import('blots/block/embed');
 
+// Para insertar como HTML texto del usuario o del modelo sin que se interprete como etiquetas
+function escaparHTML(texto) {
+    return String(texto ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
+// Las descripciones del servidor separan las líneas con <br>: es la única etiqueta que se respeta
+function escaparDescripcion(texto) {
+    return escaparHTML(texto).replace(/&lt;br\s*\/?&gt;/gi, "<br>");
+}
+
+const ETIQUETAS_TABLA = ["TABLE", "CAPTION", "COLGROUP", "COL", "THEAD", "TBODY", "TFOOT", "TR", "TH", "TD", "BR"];
+const ETIQUETAS_SIN_TEXTO = ["SCRIPT", "STYLE", "TEMPLATE", "NOSCRIPT", "IFRAME", "OBJECT", "SVG", "MATH"];
+
+// Copia el HTML de una tabla dejando solo las etiquetas de tabla y los atributos colspan y rowspan.
+// Del resto de etiquetas se conserva el texto.
+function sanearTabla(html) {
+    const origen = new DOMParser().parseFromString(String(html ?? ""), "text/html").body;
+    const destino = document.createElement("div");
+
+    const copiar = (desde, hasta) => {
+        desde.childNodes.forEach(hijo => {
+            if (hijo.nodeType === Node.TEXT_NODE) {
+                hasta.appendChild(document.createTextNode(hijo.textContent));
+                return;
+            }
+            if (hijo.nodeType !== Node.ELEMENT_NODE) return;
+
+            const etiqueta = hijo.tagName.toUpperCase();
+            if (ETIQUETAS_SIN_TEXTO.includes(etiqueta)) return;
+            if (!ETIQUETAS_TABLA.includes(etiqueta)) {
+                copiar(hijo, hasta);
+                return;
+            }
+
+            const copia = document.createElement(etiqueta);
+            if (etiqueta === "TD" || etiqueta === "TH") {
+                ["colspan", "rowspan"].forEach(atributo => {
+                    const valor = hijo.getAttribute(atributo);
+                    if (/^\d{1,3}$/.test(valor || "")) copia.setAttribute(atributo, valor);
+                });
+            }
+            copiar(hijo, copia);
+            hasta.appendChild(copia);
+        });
+    };
+
+    copiar(origen, destino);
+    return destino.innerHTML;
+}
+
 class TableBlot extends BlockEmbed {
     static create(value) {
         const node = super.create();
 
-        node.innerHTML = value;
+        node.innerHTML = sanearTabla(value);
         node.setAttribute("contenteditable", "true");
 
         return node;
@@ -185,17 +246,19 @@ Quill.register('modules/imageResize', ImageResize.default);
 
 quill = new Quill('#editor', {
     theme: 'snow',
+    placeholder: 'Escribe, pega o carga un texto (.docx o .txt)',
     modules: {
         imageResize: {
             modules: ['Resize', 'DisplaySize']
         },
+        // userOnly: los resaltados se aplican desde el código y no deben ocupar el historial de deshacer
+        history: {
+            delay: 1000,
+            maxStack: 500,
+            userOnly: true
+        },
         toolbar: {
             container: "#toolbar",
-            history: {
-                delay: 1000,
-                maxStack: 500,
-                userOnly: true
-            },
             handlers: {
                 //addComment: addCom,
                 //analyze: analyzeText,
@@ -285,13 +348,16 @@ document.addEventListener('mouseup', () => {
   document.body.style.cursor = '';
 });
 
-document.getElementById("newDocumentBtn").addEventListener("click", () => {
-    if (hasUnsavedChanges()) {
+// Antes de sustituir el documento (hoja en blanco, cargar archivo o texto de ejemplo)
+function confirmarDescarte() {
+    if (analisisEnCurso) return false;
+    if (!hasUnsavedChanges()) return true;
+    return confirm("Se eliminará todo el contenido. ¿Deseas continuar?");
+}
 
-        if (!confirm("Se eliminará todo el contenido. ¿Deseas continuar?")) {
-            return;
-        }
-    }
+document.getElementById("newDocumentBtn").addEventListener("click", () => {
+    if (!confirmarDescarte()) return;
+
     analysisPerformed = false;
 
     resetEditor();
@@ -316,7 +382,10 @@ document.getElementById("toggleHighlight").addEventListener("change", (e) => {
 function resetEditor() {
     // Vaciar el editor
     quill.setContents([]);
+    // Deshacer no debe mezclar el documento anterior con el nuevo
+    quill.history.clear();
 
+    clearTimeout(spellcheckTimeout);
     clearSpellcheck();
 
     // Limpiar comentarios
@@ -336,11 +405,22 @@ function resetEditor() {
 
     activeCommentId = null;
     activeType = null;
+    commentsLocked = false;
+    highlightParagraphs = false;
+    selectedComment = null;
+    totalOracionesPorParrafo = {};
+    conteoErroresPorTipoParrafo = {};
+    porcentajesPorTipoParrafo = {};
+    cerrarModalSugerencia();
 
     // Limpiar numeración de párrafos
     paragraphNumbers = [];
 
     // Actualizar la interfaz
+    document.getElementById("filterParagraph").value = "all";
+    document.getElementById("filterType").value = "todos";
+    updateFilterOptions();
+    updateAnalyzeButton();
     updateParagraphFilter();
     renderComments();
     updateParagraphNumbers();
@@ -348,6 +428,22 @@ function resetEditor() {
 
     // Restablecer otros estados si los tienes
     contenidoModificado = false;
+}
+
+// Sustituye el documento por uno nuevo, sin dejar restos del análisis del anterior
+async function cargarDocumento(insertarContenido) {
+    resetEditor();
+    insertarContenido();
+
+    // Los títulos se detectan con el contenido ya pintado
+    await new Promise(r => setTimeout(r, 0));
+    detectAndFormatTitles();
+
+    updateParagraphNumbers();
+    updateParagraphFilter();
+    highlightParagraphFromFilter();
+    renderComments();
+    setOriginalContent();
 }
 //const editToggle = document.getElementById("editToggle");
 //const editLabel = document.getElementById("editLabel");
@@ -379,7 +475,7 @@ document.getElementById("filterParagraph").addEventListener("change", () => {
 })
 document.getElementById("commentsList").style.display="none";
 
-function detectAndFormatTitles() {
+function detectAndFormatTitles(source = "api") {
     const blocks = quill.root.querySelectorAll("p");
 
     blocks.forEach((block) => {
@@ -423,15 +519,14 @@ function detectAndFormatTitles() {
         ) {
             const index = quill.getIndex(Quill.find(block));
 
-            quill.formatLine(index, 1, "header", 1);
+            quill.formatLine(index, 1, "header", 1, source);
         }
     });
 }
 
 document.getElementById("exampleTextBtn").addEventListener("click", async() => {
+    if (!confirmarDescarte()) return;
     try {
-        resetEditor();
-        setOriginalContent();
         const response = await fetch("/static/ejemplo.docx");
         if (!response.ok) throw new Error("No se pudo cargar el archivo");
 
@@ -441,20 +536,14 @@ document.getElementById("exampleTextBtn").addEventListener("click", async() => {
             arrayBuffer: arrayBuffer
         });
 
-        quill.setContents([]);
-        quill.clipboard.dangerouslyPasteHTML(result.value);
+        await cargarDocumento(() => quill.clipboard.dangerouslyPasteHTML(result.value));
         //const text = await response.text(); //Esto sirve si el texto que estoy cargando es un txt
 
         //quill.setText(text);
 
-        setTimeout(() => {
-            detectAndFormatTitles();
-            quill.formatText(0, quill.getLength(), {color: "#000000"});
-            updateParagraphNumbers();
-            updateParagraphFilter();
-            showIntentionalityModal();
-            setOriginalContent();
-        }, 0);
+        quill.formatText(0, quill.getLength(), {color: "#000000"});
+        setOriginalContent();
+        showIntentionalityModal();
 
     } catch (error) {
         console.error(error);
@@ -472,7 +561,8 @@ quill.root.addEventListener("paste", () => {
     editorWasEmpty = quill.getText().trim().length===0;
     setTimeout(() => {
 
-        detectAndFormatTitles();
+        // "user" para que deshacer el pegado deshaga también los títulos
+        detectAndFormatTitles("user");
 
         const text = quill.getText().trim();
 
@@ -489,17 +579,20 @@ document.getElementById("loadFileBtn").addEventListener("click", () => {
 });
 
 document.getElementById("fileInput").addEventListener("change", async (e) => {
-    clearSpellcheck();
     const file = e.target.files[0];
+    // Si no se vacía, volver a elegir el mismo archivo no lanza el evento
+    e.target.value = "";
     if (!file) return;
 
     const name = file.name.toLowerCase();
 
     try {
+        let insertarContenido;
+
         // 📄 TXT
         if (name.endsWith(".txt")) {
             const text = await file.text();
-            quill.setText(text);
+            insertarContenido = () => quill.setText(text);
         }
 
         // 📄 DOCX
@@ -510,12 +603,7 @@ document.getElementById("fileInput").addEventListener("change", async (e) => {
 
             const html = result.value;
 
-            quill.clipboard.dangerouslyPasteHTML(html);
-
-            setTimeout(() => {
-                detectAndFormatTitles();
-            }, 0);
-
+            insertarContenido = () => quill.clipboard.dangerouslyPasteHTML(html);
         }
 
         else {
@@ -523,19 +611,11 @@ document.getElementById("fileInput").addEventListener("change", async (e) => {
             return;
         }
 
-        comments = [];
-        hasPendingChanges = false;
-        commentsLocked = false;
-        updateParagraphNumbers();
-        document.getElementById("filterParagraph").value = "all";
-        updateParagraphFilter();
-        const paragraphFilter = document.getElementById("filterParagraph");
-        paragraphFilter.value = "all";
-        paragraphFilter.dispatchEvent(new Event("change"));
-        updateFilterOptions();
-        renderComments();
+        // El archivo ya se ha leído bien: hasta aquí no se ha tocado el documento actual
+        if (!confirmarDescarte()) return;
+
+        await cargarDocumento(insertarContenido);
         showIntentionalityModal();
-        setOriginalContent();
     } catch(err) {
         console.error(err);
         alert("Error al cargar el archivo");
@@ -648,6 +728,14 @@ document.getElementById("downloadPdfBtn").addEventListener("click", () => {
     editor.prepend(style);
 
 
+    // El gris de los párrafos no activos es solo de la pantalla. Sin transición: si no, el PDF
+    // se captura mientras el color todavía está cambiando.
+    editor.style.color = "#000";
+    editor.querySelectorAll(BLOCK_SELECTOR).forEach(bloque => {
+        bloque.style.color = "#000";
+        bloque.style.transition = "none";
+    });
+
     editor.style.fontSize = "12pt";
     editor.style.fontFamily = "Arial";
     editor.style.padding = "0";
@@ -751,6 +839,9 @@ quill.on("text-change", (delta, oldDelta, source) => {
 
     scheduleSpellcheck();
 
+    // Al deshacer un borrado vuelve también el resaltado que tenía el texto, aunque ya no toque
+    if (quill.history.ignoreChange && !activeType) clearHighlights();
+
     if (!textoActual){
         comments = [];
         lastAnalyzedParagraphs = {};
@@ -774,18 +865,20 @@ quill.on("text-change", (delta, oldDelta, source) => {
 
     if (!changed.length && !structureChanged) {
         // Solo se ha modificado algo que no afecta al análisis, como una tabla
+        // o el texto ha vuelto a ser el analizado: los comentarios vuelven a valer
         hasPendingChanges = false;
+        modifiedParagraphs.clear();
+        unlockComments();
+        updateParagraphNumbers();
         updateAnalyzeButton();
         renderComments();
         return;
     }
 
     hasPendingChanges = true;
+    marcarParrafosModificados(changed);
     lockComments();
 
-    changed.forEach(par => {
-        modifiedParagraphs.set(par.index, true);
-    });
     updateParagraphNumbers();
     updateAnalyzeButton();
     renderComments();
@@ -804,25 +897,28 @@ quill.on("text-change", (delta, oldDelta, source) => {
 //}
 
 async function reanalyzeModifiedParagraphs() {
+    await ejecutarAnalisis(reanalizarCambios);
+}
+
+async function reanalizarCambios(signal) {
     unlockComments();
     const structureChanged = JSON.stringify(getDocumentStructureSignature())!== JSON.stringify(lastStructure);
 
     const changed = getChangedParagraphs();
     if (!changed.length && !structureChanged){
         console.log("No hay cambios que recalcular");
+        hasPendingChanges = false;
+        modifiedParagraphs.clear();
+        updateParagraphNumbers();
+        renderComments();
         return;
     }
-    const overlay = document.getElementById("analysisOverlay");
-    overlay.style.display = "flex";
 
     const total = changed.length;
     let current = 0;
-    resetProgress();
-    updateProgress(current, total, "paragraph");
+    updateProgress(current, total, total > 0 ? "paragraph" : "global");
 
-    comments = comments.filter(c => !c.global);
-
-    await waitEstimate.fetchEstado();
+    await waitEstimate.fetchEstado(signal);
     const unidadesCambiados = changed.map(par => contarUnidadesParrafo(par.text));
     waitEstimate.begin(unidadesCambiados.reduce((a, b) => a + b, 0));
     let unidadesHechas = 0;
@@ -832,21 +928,27 @@ async function reanalyzeModifiedParagraphs() {
     const globalDataPromise = pedirJSON("/analyse_document", {
         texto: textoCompleto,
         intencionalidad: textIntentions
-    });
+    }, signal);
     globalDataPromise.catch(() => {});  // si falla antes de esperarla, el error se trata al esperarla
 
     const paragraphs = Array.from(quill.root.querySelectorAll(BLOCK_SELECTOR))
         .filter(x =>
         x.textContent.replace(/\u200B/g, "").trim().length > 0);
 
+    // Si se han borrado párrafos, los números que ya no existen no pueden conservar sus comentarios
+    comments = comments.filter(c => c.global || c.paragraph <= paragraphs.length);
+    Object.keys(lastAnalyzedParagraphs).forEach(numero => {
+        if (Number(numero) > paragraphs.length) delete lastAnalyzedParagraphs[numero];
+    });
+
     let globalData;
     try {
     for (const [k, par] of changed.entries()) {
         const p = paragraphs[par.index - 1];
         if (!p) continue;
-        const start = quill.getIndex(Quill.find(p));
+        const start = getInicioTexto(p);
 
-        const data = await analyzeSingleParagraph(par.text, start);
+        const data = await analyzeSingleParagraph(par.text, start, signal);
         unidadesHechas += unidadesCambiados[k];
         waitEstimate.progress(unidadesHechas);
         comments = comments.filter(c => c.paragraph !== par.index);
@@ -885,10 +987,13 @@ async function reanalyzeModifiedParagraphs() {
     globalData = await globalDataPromise;
     } catch (err) {
         // Los párrafos ya recalculados quedan actualizados; el resto sigue pendiente de recalcular
-        hasPendingChanges = modifiedParagraphs.size > 0;
-        renderComments();
-        terminarAnalisisConError(err);
-        return;
+        // (y también el análisis global, que es lo último que se recoge)
+        hasPendingChanges = true;
+        marcarParrafosModificados(getChangedParagraphs());
+        lockComments();
+        updateParagraphFilter();
+        updateParagraphNumbers();
+        throw err;
     }
 
 
@@ -904,7 +1009,9 @@ async function reanalyzeModifiedParagraphs() {
         paragraph: -1
     }));
 
+    comments = comments.filter(c => !c.global);
     comments.push(...globalComments);
+    marcarParrafosModificados(getChangedParagraphs());
     hasPendingChanges = modifiedParagraphs.size>0;
     if (hasPendingChanges && analysisPerformed) {
         lockComments();
@@ -920,9 +1027,6 @@ async function reanalyzeModifiedParagraphs() {
     renderComments();
     updateParagraphFilter();
     updateParagraphNumbers();
-    updateAnalyzeButton();
-    waitEstimate.stop();
-    overlay.style.display = "none";
     analysisPerformed = true;
     lastStructure = getDocumentStructureSignature();
 }
@@ -1017,6 +1121,7 @@ function getDocumentStructureSignature() {
 }
 
 document.getElementById("filterType").addEventListener("change", () => {
+    updateParagraphFilterState();
     renderComments();
 })
 
@@ -1097,10 +1202,35 @@ generateBtn.addEventListener('click', async () => {
 
  */
 // Cerar modal sin cambios
-closeModalBtn.addEventListener('click', ()=>{
-    modal.style.display="none";
+closeModalBtn.addEventListener('click', cerrarModalSugerencia);
+
+function cerrarModalSugerencia() {
+    // Si había una sugerencia generándose, ya no interesa
+    if (suggestionController) suggestionController.abort();
+    suggestionController = null;
+    document.getElementById("suggestionOverlay").style.display = "none";
+
+    document.getElementById("suggestionModal").style.display = "none";
     currentModalComment = null;
-})
+    sugerenciaActual = "";
+    mostrarAvisoModal("");
+}
+
+// Aviso dentro del modal que no tapa la sugerencia, por si se quiere copiar a mano
+function mostrarAvisoModal(texto) {
+    let aviso = document.getElementById("suggestionNotice");
+    if (!aviso) {
+        aviso = document.createElement("div");
+        aviso.id = "suggestionNotice";
+        aviso.className = "suggestion-notice";
+        aviso.setAttribute("role", "alert");
+        const pie = document.querySelector("#suggestionModal .modal-footer");
+        pie.parentNode.insertBefore(aviso, pie);
+    }
+    aviso.textContent = texto;
+    aviso.style.display = texto ? "block" : "none";
+}
+
 //Generar otra sugerencia
 newSuggestionBtn.addEventListener('click', async()=>{
     if (!currentModalComment) return;
@@ -1109,27 +1239,30 @@ newSuggestionBtn.addEventListener('click', async()=>{
 // Usar sugerencia
 useSuggestionBtn.addEventListener('click', () => {
 
-    if (!currentModalComment) return;
-    const start = getUpdatedSentenceIndex(currentModalComment);
-    const originalSentence = currentModalComment.oracion;
-    const newSentence = currentModalComment.suggestion;
+    if (!currentModalComment || !sugerenciaActual) return;
+
+    const oracion = localizarOracion(currentModalComment);
+    if (!oracion) {
+        mostrarAvisoModal("No se ha podido aplicar la sugerencia porque la oración original ya no está " +
+            "en el párrafo tal como se analizó. El texto no se ha modificado: " +
+            "puedes copiar la sugerencia o volver a analizar.");
+        return;
+    }
 
     const Delta = Quill.import("delta");
+    // Cada sugerencia se deshace por separado, sin mezclarse con lo que se acabe de escribir
+    quill.history.cutoff();
+    // Con "user" se puede deshacer, y el manejador de text-change marca el párrafo como modificado
     quill.updateContents(
         new Delta()
-            .retain(start)
-            .delete(originalSentence.length)
-            .insert(newSentence)
+            .retain(oracion.index)
+            .insert(sugerenciaActual)
+            .delete(oracion.length),
+        "user"
     );
-    modifiedParagraphs.set(currentModalComment.paragraph, true);
-    suggestionModal.style.display = "none";
-    currentModalComment = null;
-    updateParagraphNumbers();
+    quill.history.cutoff();
+    cerrarModalSugerencia();
     updateParagraphFilter();
-    hasPendingChanges=true;
-    updateAnalyzeButton();
-    updateParagraphNumbers();
-    lockComments();
     /*
     // Cuando era del párrafo completo
     if (!currentModalComment) return;
@@ -1202,9 +1335,6 @@ function setMode(mode) {
     //document.getElementById("addCommentFirst10Btn").style.display = isFeedback ? "block" : "none";
     document.getElementById("analysisContainer").style.display = isAnalysis ? "block" : "none";
     document.getElementById("analyzeBtn").style.display = isAnalysis ? "block" : "none";
-    document.getElementById("filterType").addEventListener("change", () => {
-        updateParagraphFilterState();
-    });
     document.querySelector(".highlight-switch-block").style.display = showFilter ? "inline-flex" : "none";
 
     //if (isFeedback && hasPendingChanges){
@@ -1421,8 +1551,8 @@ function renderComments(){
       "morfosintaxis": "comment-morfosintaxis",
       "léxico-semántico": "comment-lexico",
       "pragmático-discursivo": "comment-pragmatico",
-      "accesibilidad": "comment-accesibilidad",
-      "estadísticas": "comment-estadisticas"
+      "legibility": "comment-accesibilidad",
+      "estadistica": "comment-estadisticas"
     };
 
     // Para filtrar
@@ -1436,12 +1566,17 @@ function renderComments(){
         return !/^H[1-6]$/.test(info.tag);
     });
 
+    // Las estadísticas salen siempre: no cuentan como comentarios detectados
+    const hayComentarios = filtered.some(c => c.type !== "estadistica");
+
     const existsType = filtered.some(c => c.name === activeType);
     if (!existsType){
         activeType = null;
         activeCommentId = null;
         clearHighlights();
     }
+
+    pintarCategorias(filtered, filter, paragraphFilter);
 
     // Filtro por tipo
     if (filter != "todos") {
@@ -1460,20 +1595,17 @@ function renderComments(){
     }
 
     if (filtered.length === 0) {
-        if (analysisPerformed) {
-            panel.style.display = "block";
-            panel.innerHTML = `
-            <div class="no-comments">
-                No se han detectado comentarios.
-            </div>
-        `;
-        } else {
-
+        const hayFiltro = filter !== "todos" || paragraphFilter !== "all";
+        let mensaje = "Analiza el documento para obtener comentarios.";
+        if (analysisPerformed || hasParagraphAnalysis) {
+            mensaje = hayComentarios && hayFiltro
+                ? "No hay comentarios con este filtro."
+                : "No se han detectado comentarios.";
         }
         panel.style.display = "block";
-            panel.innerHTML = `
+        panel.innerHTML = `
             <div class="no-comments">
-                Analiza el documento para obtener comentarios.
+                ${mensaje}
             </div>
         `;
         return;
@@ -1717,7 +1849,7 @@ function renderComments(){
                 <u>Después:</u><br>
                 <em>Los investigadores realizaron las mediciones.</em>`,
             eliptico: `
-                <span class="highlight">Parece que se han encadenado varias oraciones son sujeto explícito, considere explicitar el sujeto en alguna de las oraciones marcadas.</span><br><br>
+                <span class="highlight">Parece que se han encadenado varias oraciones sin sujeto explícito, considere explicitar el sujeto en alguna de las oraciones marcadas.</span><br><br>
                 El encadenamiento de oraciones sin sujeto explícito en el mismo párrafo puede dificultar la identificación del sujeto que realiza la acción y genera ambigüedad entre los agentes implicados.<br><br>
                 <strong>Ejemplo</strong><br><br>
                 <u>Antes:</u><br>
@@ -1811,14 +1943,14 @@ function renderComments(){
                 Los textos divulgativos disponen de una estructura básica dividida en tres partes: introducción, desarrollo y conclusión. Este tipo de textos resultan más claros cuando dicha estructura es perceptible por el lector.<br><br>
                 `,
             digresion: `
-                <span class="highlight">Parece que el párrafo es complejo, considere revisar la complejidad de las oraciones del párrafo. Reduzca, por ejemplo, el uso acumulado de varios de estos elementos: subordinaciones, coordinaciones, incisos, nominalizaciones y cambios temáticos.</span><br><br>
+                <span class="highlight">Parece que el texto se aleja en algún punto del tema principal, considere eliminar o acortar las ideas secundarias, los ejemplos o los detalles que no ayuden a explicarlo.</span><br><br>
                 Los textos que presentan digresiones o se desvían del tema principal son más difíciles de entender.<br><br>
                 <strong>Ejemplo</strong><br><br>
                 Si el texto explica el cambio climático, evite incluir extensas descripciones sobre la historia de la navegación, salvo que tengan relación directa con el tema tratado.<br><br>
                 `,
             parrafoComplejo: `
-                <span class="highlight">Parece que la información proporcionada podría resultar compleja/abstracta para un receptor no experto. Considere adaptarla a un destinatario con estudios medios.</span><br><br>
-                El párrafo resulta complejo cuando acumulan subordinaciones, coordinaciones, incisos, nominalizaciones y cambios temáticos. La concentración de varios de estos recursos en un solo párrafo incrementa significativamente el esfuerzo de lectura. <br><br>
+                <span class="highlight">Parece que el párrafo es complejo, considere revisar la complejidad de las oraciones del párrafo. Reduzca, por ejemplo, el uso acumulado de varios de estos elementos: subordinaciones, coordinaciones, incisos, nominalizaciones y cambios temáticos.</span><br><br>
+                El párrafo resulta complejo cuando se acumulan subordinaciones, coordinaciones, incisos, nominalizaciones y cambios temáticos. La concentración de varios de estos recursos en un solo párrafo incrementa significativamente el esfuerzo de lectura. <br><br>
                 <strong>Ejemplo</strong><br><br>
                 <u>Antes:</u><br>
                 <em>El informe, elaborado por diferentes grupos de investigación y revisado posteriormente por especialistas internacionales, analiza múltiples aspectos, que resultan fundamentales, relacionados con la temperatura, la biodiversidad, los recursos hídricos y la economía.</em><br><br>
@@ -1863,7 +1995,7 @@ function renderComments(){
                 <span class="highlight">Parece que podría haber una inconsistencia en el sistema de listas y/o enumeraciones, considere revisar el formato de las enumeraciones del texto para asegurar su uniformidad.</span><br><br>
                 Es recomendable que las listas o enumeraciones del texto mantengan siempre el mismo criterio y eviten utilizar números, letras o símbolos de forma arbitraria.<br><br>`,
             lexFrec: `
-                <span class="highlight">Parece que se ha usado léxico poco frecuente, considere revisar el uso de palabras pocos frecuentes en español.</span><br><br>
+                <span class="highlight">Parece que se ha usado léxico poco frecuente, considere revisar el uso de palabras poco frecuentes en español.</span><br><br>
                 Los textos divulgativos requieren usar palabras frecuentes del español y ampliamente conocidas por los hispanohablantes para maximizar las posibilidades de que los lectores conozcan su significado. <br><br>
                 Al hacer click con el botón derecho en alguna oración remarcada dará la opción de generar una sugerencia.<br><br>
                 <strong>Ejemplo</strong><br><br>
@@ -1979,7 +2111,7 @@ function renderComments(){
                 <em><span class="highlight">La temperatura había aumentado.</span> Esta conclusión se obtuvo tras diversos análisis y revisiones.</em>`,
             titulo: `
                 <span class="highlight">Parece que el título ofrece poca información sobre el contenido, considere utilizar un título más descriptivo y específico.</span><br><br>
-                Los títulos deben anticipan adecuadamente el contenido para que el lector pueda prever qué información encontrará. Para ello, se recomienda utilizar títulos descriptivos y específicos.<br><br>
+                Los títulos deben anticipar adecuadamente el contenido para que el lector pueda prever qué información encontrará. Para ello, se recomienda utilizar títulos descriptivos y específicos.<br><br>
                 <strong>Ejemplo</strong><br><br>
                 <u>Antes:</u><br>
                 <em>Resultados.</em><br><br>
@@ -1998,7 +2130,7 @@ function renderComments(){
                 <em>Una vez descritas las causas del fenómeno, analizaremos ahora sus principales consecuencias.</em>`,
             textoLargo: `
                 <span class="highlight">Parece que el texto presenta una longitud elevada para el género divulgativo, considere reducir su extensión o distribuir mejor la información.</span><br><br>
-                El texto supera la longitud habitual para el género de la difusión. Esta extensión suele situarse en las 1500 o 2000.<br><br>`,
+                El texto supera la longitud habitual para el género de la difusión. Esta extensión suele situarse en las 1500 o 2000 palabras.<br><br>`,
             negrita: `
                 <span class="highlight">Parece que la negrita se utiliza con una finalidad distinta de la habitual en divulgación, considere reservar su uso principalmente para títulos y encabezados.</span><br><br>
                 Los textos divulgativos suelen utilizar la cursiva para resaltar las palabras. El uso de la negrita está reservado para los títulos.<br><br>`,
@@ -2054,7 +2186,7 @@ function renderComments(){
                 Los textos dirigidos a un público amplio evitan las expresiones propias de una variedad geográfica concreta. Así se facilita la comprensión de los lectores de cualquier área geográfica. `,
             conoPrevio: `
                 <span class="highlight">Parece que el texto presupone conocimientos previos especializados, considere introducir o explicar los conceptos necesarios para facilitar la comprensión.</span><br><br>
-                Los textos dirigidos a un público amplio deben evitar da por supuesto el conocimiento de conceptos, teorías, instituciones o procesos especializados. Por esa razón, recomienda prescindir de expresiones que presupongan conocimientos compartidos e introduzca los conceptos necesarios para comprender el texto.<br><br>
+                Los textos dirigidos a un público amplio deben evitar dar por supuesto el conocimiento de conceptos, teorías, instituciones o procesos especializados. Por esa razón, recomienda prescindir de expresiones que presupongan conocimientos compartidos e introduzca los conceptos necesarios para comprender el texto.<br><br>
                 <strong>Ejemplo</strong><br><br>
                 <u>Antes:</u><br>
                 <em><span class="highlight">Como todos sabemos</span>, el efecto invernadero es un fenómeno ampliamente conocido.</em><br><br>
@@ -2143,7 +2275,11 @@ function renderComments(){
             estadística: first.description,
 
         }
-        desc.innerHTML = descriptionMap[first.name] || first.text;
+        // Los textos fijos de descriptionMap llevan HTML propio; lo que viene del servidor se escapa
+        const descripcion = descriptionMap[first.name] || first.text;
+        desc.innerHTML = descripcion === first.description || descripcion === first.text
+            ? escaparDescripcion(descripcion)
+            : descripcion;
         //desc.innerText = descriptionMapAntiguo[first.name] || first.text;
 
         // Botón quitar sugerencia
@@ -2230,6 +2366,7 @@ if (activeCommentId != null) {
 
         div.appendChild(title);
         div.appendChild(desc);
+        completarTarjeta(div, title, desc, group, isActiveGroup);
   //      if (btn!==null){
    //         div.appendChild(btn);
    //     }
@@ -2277,6 +2414,11 @@ function unlockComments() {
 
 // Añadir comentarios del texto completo
 async function addCommentText() {
+    await ejecutarAnalisis(analizarTextoCompleto);
+}
+
+async function analizarTextoCompleto(signal) {
+    const anterior = guardarAnalisis(); // por si falla o se cancela
     //quill.removeFormat(0, quill.getLength());
     clearHighlights();
     modifiedParagraphs.clear();
@@ -2297,21 +2439,18 @@ async function addCommentText() {
     updateParagraphFilter();
 
     const textoCompleto = quill.getText().trim();
-    await waitEstimate.fetchEstado();
+    await waitEstimate.fetchEstado(signal);
     // El análisis global no depende de los párrafos: se lanza ya y se recoge al final
     const globalDataPromise = pedirJSON("/analyse_document", {
         texto: textoCompleto,
         intencionalidad: textIntentions
-    });
+    }, signal);
     globalDataPromise.catch(() => {});  // si falla antes de esperarla, el error se trata al esperarla
 
 
     comments = [];
 
     let original;
-    // Mostrar overlay de bloqueo
-    const overlay = document.getElementById("analysisOverlay");
-    overlay.style.display = "flex";
 
     const paragraphs = quill.root.querySelectorAll(BLOCK_SELECTOR);
     let visibleIndex = 1;
@@ -2335,14 +2474,14 @@ async function addCommentText() {
     for (let p of paragraphsArray) {
         const text = p.textContent.replace(/\u200B/g, "").trim();
         if (!text) continue;
-        lastAnalyzedParagraphs[visibleIndex] = {text, tag: p.tagName};
 
         const oraciones = text.split(/[.!?]+/).filter(s => s.trim().length > 0);
         totalOracionesPorParrafo[visibleIndex] = oraciones.length;
 
-        const start = quill.getIndex(Quill.find(p));
+        const start = getInicioTexto(p);
 
-        const data = await analyzeSingleParagraph(text, start);
+        const data = await analyzeSingleParagraph(text, start, signal);
+        lastAnalyzedParagraphs[visibleIndex] = {text, tag: p.tagName};
         unidadesHechas += unidadesPorParrafo[current];
         waitEstimate.progress(unidadesHechas);
 
@@ -2391,10 +2530,8 @@ async function addCommentText() {
     // Petición global lanzada al principio (en paralelo con los párrafos)
     globalData = await globalDataPromise;
     } catch (err) {
-        comments = [];
-        renderComments();
-        terminarAnalisisConError(err);
-        return;
+        restaurarAnalisis(anterior);
+        throw err;
     }
 
 
@@ -2414,16 +2551,13 @@ async function addCommentText() {
 
     resetAnalysisFilters
 
+    // Antes de pintar: si no hay comentarios, el mensaje depende de si ya se ha analizado
+    analysisPerformed=true;
     renderComments();
 
     hasPendingChanges = false;
-    updateAnalyzeButton();
 
     updateGenerateSuggestionButton();
-    // ocultar overlay
-    waitEstimate.stop();
-    overlay.style.display ="none";
-    analysisPerformed=true;
     lastStructure = getDocumentStructureSignature();
 
 }
@@ -2431,16 +2565,28 @@ async function addCommentText() {
 
 // Añadir comentarios del párrafo seleccionado
 async function addCommentParagraph() {
+    if (appMode === "write") {
+        alert("Cambia a modo feedback para analizar el párrafo.");
+        return;
+    }
+
+    // Antes de bloquear el editor, que pierde el cursor
+    const parrafoCursor = getParagraphAtCursor();
+    if (!parrafoCursor || !parrafoCursor.paragraphText.replace(/\u200B/g, "").trim()) {
+        alert("Coloca el cursor dentro de un párrafo.");
+        return;
+    }
+    await ejecutarAnalisis(signal => analizarParrafoCursor(parrafoCursor, signal));
+}
+
+async function analizarParrafoCursor(parrafoCursor, signal) {
+    const anterior = guardarAnalisis(); // por si falla o se cancela
     //quill.removeFormat(0, quill.getLength());
     clearHighlights();
     modifiedParagraphs.clear();
     hasFullAnalysis = false;
     hasParagraphAnalysis = true;
 
-    if (appMode === "write") {
-        alert("Cambia a modo feedback para analizar el párrafo.");
-        return;
-    }
     quill.root.querySelectorAll(BLOCK_SELECTOR).forEach(p =>
         p.classList.remove("active-paragraph"));
 
@@ -2448,13 +2594,10 @@ async function addCommentParagraph() {
     unlockComments();
     analyzingParagraph = true;
 
-    const text = getParagraphAtCursor();
-    if (!text) {
-        alert("Coloca el cursor dentro de un párrafo.");
-        return;
-    }
-
-    const {paragraphText, start} = text;
+    const {start} = parrafoCursor;
+    let paragraphText = "";
+    let inicioTexto = start;
+    let tag = null;
     analyzedParagraphStart = start;
 /*
     const range = quill.getSelection();
@@ -2484,10 +2627,9 @@ async function addCommentParagraph() {
                 currentParagraphNumber = visibleIndex;
                 p.classList.add("active-paragraph");
 
-                lastAnalyzedParagraphs[currentParagraphNumber] = {
-                    text: paragraphText,
-                    tag: p.tagName
-                };
+                paragraphText = pText;
+                inicioTexto = getInicioTexto(p);
+                tag = p.tagName;
 
             } else {
                 p.classList.remove("active-paragraph");
@@ -2512,30 +2654,29 @@ async function addCommentParagraph() {
         highlightParagraphFromFilter();
     }
 
-    // Mostrar overlay de bloqueo
-    const overlay = document.getElementById("analysisOverlay");
-    overlay.style.display = "flex";
-
     let parrafo = paragraphText;
     const textoCompleto = quill.getText().trim();  // igual que en addCommentText: comparten la caché global
-    await waitEstimate.fetchEstado();
-    waitEstimate.begin(contarUnidadesParrafo(paragraphText));
-    comments = [];
     let data;
     let globalData;
     try {
+        await waitEstimate.fetchEstado(signal);
+        waitEstimate.begin(contarUnidadesParrafo(paragraphText));
         // Las dos peticiones son independientes: se lanzan a la vez
         [globalData, paragraphData] = await Promise.all([
             pedirJSON('/analyse_document', {
                 texto: textoCompleto,
                 intencionalidad: textIntentions
-            }),
-            pedirJSON("/analyse_paragraph", {"parrafo": parrafo, "start": start, intencionalidad: textIntentions})
+            }, signal),
+            pedirJSON("/analyse_paragraph",
+                {"parrafo": parrafo, "start": inicioTexto, intencionalidad: textIntentions}, signal)
         ]);
     } catch (err) {
-        renderComments();
-        terminarAnalisisConError(err);
-        return;
+        restaurarAnalisis(anterior);
+        throw err;
+    }
+    comments = [];
+    if (currentParagraphNumber !== null) {
+        lastAnalyzedParagraphs[currentParagraphNumber] = {text: paragraphText, tag};
     }
     // Procesamos comentarios por chunks para no bloquear el hilo
     const CHUNK_SIZE = 5;
@@ -2559,7 +2700,7 @@ async function addCommentParagraph() {
                 comments.push(item)
             } else {
                 comments.push(
-                    buildComment(item, text, currentParagraphNumber, start)
+                    buildComment(item, paragraphText, currentParagraphNumber, inicioTexto)
                 );
             }
         });
@@ -2572,12 +2713,8 @@ async function addCommentParagraph() {
     renderComments(activeCommentId);
     analyzingParagraph = false;
     hasPendingChanges = false;
-    updateAnalyzeButton();
 
     updateGenerateSuggestionButton();
-    // Ocultar overlay
-    waitEstimate.stop();
-    overlay.style.display = "none";
 }
 
 async function handleAnalyzeButton() {
@@ -2621,7 +2758,7 @@ function getVisibleParagraphs() {
 
 // Me selecciona todo el párrafo donde está el cursor
 function getParagraphAtCursor() {
-    const text = quill.getText(); // Todo el texto
+    const text = getTextoConIncrustados(); // Todo el texto, con las mismas posiciones que el cursor
         const range = quill.getSelection();
         if (!range) return null;
         const cursorPos = range.index;
@@ -2704,7 +2841,7 @@ async function analyzeText() {
 */
 
     //analysisContainer.innerHTML = "<strong>Análisis:</strong><br>" + description.replace(/\n/g, "<br>");
-    analysisContainer.innerHTML = description.replace(/\n/g, "<br>");
+    analysisContainer.innerHTML = escaparHTML(description).replace(/\n/g, "<br>");
 }
 
 const wrapper = document.querySelector(".editor-wrapper");
@@ -2772,28 +2909,30 @@ function updateParagraphNumbers() {
 
             container.appendChild(row);
         }
-        ;
-
-        const lastNode = blocks[blocks.length - 1];
-
-        if (lastNode) {
-
-            const rect = lastNode.getBoundingClientRect();
-
-            const spacer = document.createElement("div");
-
-            spacer.style.position = "absolute";
-            spacer.style.top =
-                quill.root.scrollHeight + "px";
-
-            spacer.style.height = rect.height + "px";
-            spacer.style.width = "100%";
-
-            container.appendChild(spacer);
-        }
-
-        attachParagraphHover();
     });
+
+    // Sin párrafos numerados no hace falta ni el espacio final ni los eventos
+    if (count === 1) return;
+
+    const lastNode = blocks[blocks.length - 1];
+
+    if (lastNode) {
+
+        const rect = lastNode.getBoundingClientRect();
+
+        const spacer = document.createElement("div");
+
+        spacer.style.position = "absolute";
+        spacer.style.top =
+            quill.root.scrollHeight + "px";
+
+        spacer.style.height = rect.height + "px";
+        spacer.style.width = "100%";
+
+        container.appendChild(spacer);
+    }
+
+    attachParagraphHover();
 }
 
 // Para que la sugerencia me aparezca en el número del contador de párrafo
@@ -3016,13 +3155,44 @@ function highlightParagraphFromFilter() {
     }
 }
 
+// El modelo a veces rodea la sugerencia de comillas o la parte en líneas: una oración no lleva saltos
+function limpiarSugerencia(sugerencia) {
+    if (typeof sugerencia !== "string") return "";
+    return sugerencia.trim()
+        .replace(/^"""/, "").replace(/"""$/, "")
+        .replace(/^```/, "").replace(/```$/, "")
+        .replace(/\s*\n\s*/g, " ")
+        .trim();
+}
+
+// Mensaje que envía el servidor en {"error": ...}. Si no hay (p. ej. la página HTML del proxy), el de por defecto
+async function leerErrorServidor(response, mensajePorDefecto) {
+    try {
+        const data = await response.json();
+        if (data && typeof data.error === "string" && data.error) return data.error;
+    } catch (e) {
+        // La respuesta no es JSON
+    }
+    return mensajePorDefecto;
+}
+
 async function generateSuggestion(comment){
     // Mostrar overlay de bloqueo
     const overlay = document.getElementById("suggestionOverlay");
     overlay.style.display = "flex";
-    currentModalComment.suggestion = "";
-    suggestedTextArea.innerHTML = "";
+
+    if (suggestionController) suggestionController.abort();
     const controller = new AbortController();
+    suggestionController = controller;
+    // Si el modal se ha cerrado o ha cambiado de comentario, la respuesta ya no interesa
+    const vigente = () => suggestionController === controller && currentModalComment === comment;
+
+    sugerenciaActual = "";
+    useSuggestionBtn.disabled = true;
+    mostrarAvisoModal("");
+    originalTextArea.textContent = comment.oracion;
+    suggestedTextArea.textContent = "";
+
     const timeout = setTimeout(() => {
         controller.abort();
     }, 30000   );
@@ -3038,22 +3208,29 @@ async function generateSuggestion(comment){
             }),
             signal: controller.signal
         });
-        clearTimeout(timeout);
         if (!response.ok){
-            console.error(await response.text());
+            const mensaje = await leerErrorServidor(response,
+                "No se ha podido generar la sugerencia. Prueba en otro momento.");
+            console.error("Error generando sugerencia:", response.status, mensaje);
+            if (vigente()) suggestedTextArea.textContent = mensaje;
             return;
         }
         const data = await response.json();
-        let sugerencia = data.sugerencia;
-        currentModalComment.suggestion = sugerencia;
-        // Limpieza
-        sugerencia = sugerencia.trim().replace(/^"""/, "").replace(/"""$/, "").replace(/^```/, "").replace(/```$/, "").replace(/^\s+|\s+$/g, "").replace(/\n{2,}/g, "\n").replace(/^\n+|\n+$/g, "");
+        if (!vigente()) return;
+
+        const sugerencia = limpiarSugerencia(data.sugerencia);
+        if (!sugerencia) {
+            suggestedTextArea.textContent = data.mensaje || "No se ha encontrado una alternativa para esta oración.";
+            return;
+        }
 
         const diff = diffWords(comment.oracion, sugerencia);
         originalTextArea.innerHTML = diff.original;
         suggestedTextArea.innerHTML = diff.suggested;
+        sugerenciaActual = sugerencia;
+        useSuggestionBtn.disabled = false;
     } catch (err) {
-        clearTimeout(timeout);
+        if (!vigente()) return;
         if (err.name === "AbortError"){
             console.log("La generación de la sugerencia ha superado los 30 segundos.");
             suggestedTextArea.textContent =
@@ -3062,8 +3239,14 @@ async function generateSuggestion(comment){
             console.error("Error generando sugerencia:",err);
             suggestedTextArea.textContent = "Error generando sugerencia";
         }
+    } finally {
+        clearTimeout(timeout);
+        // Si ya hay otra petición en marcha, la capa es suya
+        if (suggestionController === controller) {
+            suggestionController = null;
+            overlay.style.display ="none";
+        }
     }
-    overlay.style.display ="none";
 }
 /*
 function applyParagraphSuggestion(comment){
@@ -3176,11 +3359,12 @@ function getSentenceIdFromIndex(index) {
 // POST con JSON que lanza un error si el servidor no responde bien: código de error (p. ej. el 502/504
 // del proxy, que devuelve una página HTML), respuesta que no es JSON, o {"error": ...}, que es como avisa
 // el servidor cuando un análisis largo falla después de haber empezado a responder.
-async function pedirJSON(url, cuerpo) {
+async function pedirJSON(url, cuerpo, signal) {
     const response = await fetch(url, {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify(cuerpo)
+        body: JSON.stringify(cuerpo),
+        signal
     });
     if (!response.ok) {
         throw new Error(`${url} respondió ${response.status}`);
@@ -3192,21 +3376,105 @@ async function pedirJSON(url, cuerpo) {
     return data;
 }
 
+// Botón para cancelar, dentro de la pantalla de espera
+function crearBotonCancelarAnalisis() {
+    if (document.getElementById("cancelAnalysisBtn")) return;
+    const overlay = document.getElementById("analysisOverlay");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "cancelAnalysisBtn";
+    btn.className = "cancel-analysis-btn";
+    btn.textContent = "Cancelar";
+    btn.addEventListener("click", () => {
+        if (analysisController) analysisController.abort();
+    });
+    (document.getElementById("progressContainer") || overlay).appendChild(btn);
+}
+crearBotonCancelarAnalisis();
+
+// Común a todos los análisis: uno cada vez, con la pantalla de espera puesta desde el principio,
+// el editor bloqueado y todo restaurado al terminar, tanto si acaba bien como si falla o se cancela.
+async function ejecutarAnalisis(analizar) {
+    if (analisisEnCurso) return;
+    if (!quill.getText().replace(/\u200B/g, "").trim()) {
+        alert("No hay texto que analizar. Escribe o pega un texto y vuelve a pulsar «Analizar».");
+        return;
+    }
+
+    analisisEnCurso = true;
+    const controller = new AbortController();
+    analysisController = controller;
+    const editable = quill.isEnabled();
+    let error = null;
+
+    resetProgress();
+    document.getElementById("analysisOverlay").style.display = "flex";
+    quill.enable(false);
+
+    try {
+        await analizar(controller.signal);
+    } catch (err) {
+        error = err;
+        controller.abort(); // las peticiones que queden en marcha ya no sirven
+    } finally {
+        waitEstimate.stop();
+        document.getElementById("analysisOverlay").style.display = "none";
+        quill.enable(editable);
+        analyzingParagraph = false;
+        analysisController = null;
+        analisisEnCurso = false;
+        updateAnalyzeButton();
+    }
+
+    if (error) terminarAnalisisConError(error);
+}
+
+// Estado del último análisis, para volver a él si el nuevo no llega a terminar
+function guardarAnalisis() {
+    return {
+        comments, lastAnalyzedParagraphs: {...lastAnalyzedParagraphs},
+        modifiedParagraphs: new Map(modifiedParagraphs),
+        totalOracionesPorParrafo: {...totalOracionesPorParrafo},
+        hasFullAnalysis, hasParagraphAnalysis, commentsLocked, highlightParagraphs,
+        analyzedParagraphStart, analyzedParagraphNumber,
+        filtroParrafo: document.getElementById("filterParagraph").value
+    };
+}
+
+function restaurarAnalisis(anterior) {
+    comments = anterior.comments;
+    lastAnalyzedParagraphs = anterior.lastAnalyzedParagraphs;
+    modifiedParagraphs = anterior.modifiedParagraphs;
+    totalOracionesPorParrafo = anterior.totalOracionesPorParrafo;
+    hasFullAnalysis = anterior.hasFullAnalysis;
+    hasParagraphAnalysis = anterior.hasParagraphAnalysis;
+    commentsLocked = anterior.commentsLocked;
+    highlightParagraphs = anterior.highlightParagraphs;
+    analyzedParagraphStart = anterior.analyzedParagraphStart;
+    analyzedParagraphNumber = anterior.analyzedParagraphNumber;
+
+    updateParagraphFilter();
+    document.getElementById("filterParagraph").value = anterior.filtroParrafo;
+    updateParagraphLabel();
+    updateParagraphNumbers();
+    updateGenerateSuggestionButton();
+    renderComments();
+    if (activeType) highlightByType(activeType);
+}
+
 // Si un análisis falla, la pantalla de espera no puede quedarse puesta: tapa toda la página y la única
 // salida sería recargar y perder el trabajo.
+// La quita ejecutarAnalisis; aquí solo se avisa, salvo que lo haya cancelado el propio usuario.
 function terminarAnalisisConError(err) {
+    if (err.name === "AbortError") return;
     console.error("Error en el análisis:", err);
-    waitEstimate.stop();
-    document.getElementById("analysisOverlay").style.display = "none";
-    analyzingParagraph = false;
-    updateAnalyzeButton();
     alert("No se ha podido completar el análisis porque el servidor no ha respondido a tiempo. " +
         "Espera un momento y vuelve a pulsar «Analizar»: lo que ya se había analizado irá más rápido.");
 }
 
-async function analyzeSingleParagraph(paragraphText, start) {
+async function analyzeSingleParagraph(paragraphText, start, signal) {
     const data = await pedirJSON("/analyse_paragraph",
-        { parrafo: paragraphText, start, intencionalidad: textIntentions });
+        { parrafo: paragraphText, start, intencionalidad: textIntentions }, signal);
 
     if (Array.isArray(data)) return data;
     if (data.comentarios) return data.comentarios;
@@ -3270,6 +3538,8 @@ function highlightError(index, length, type, suggestion = false, description, na
 
     const color = colors[type] || "#fff3a0";
 
+    if (index == null || !(length > 0)) return;
+
     quill.formatText(index, length, {
         background: color
     });
@@ -3326,10 +3596,10 @@ function highlightByType(type) {
         }
         if (c.paragraph === -1) return;
 
-        const index = getUpdatedIndex(c);
+        const {index, length} = getUpdatedRange(c);
         const isActive = c.name === activeType;
 
-        highlightError(index, c.length, c.type, c.suggestion, c.description, c.name, isActive);
+        highlightError(index, length, c.type, c.suggestion, c.description, c.name, isActive);
 
     })
 }
@@ -3468,6 +3738,11 @@ function forceLockEditing() {
  */
 
 
+// La lista se rehace entera: así no quedan números de párrafos que ya no existen o que han vuelto a su texto
+function marcarParrafosModificados(changed) {
+    modifiedParagraphs = new Map(changed.map(par => [par.index, true]));
+}
+
 // Párrafos que han cambiado
 function getChangedParagraphs() {
     const paragraphs = quill.root.querySelectorAll(BLOCK_SELECTOR);
@@ -3525,12 +3800,21 @@ const waitEstimate = {
 
     // Se llama antes de lanzar las peticiones del análisis: si no, el servidor contaría
     // las nuestras como si fueran de otro usuario y la estimación saldría el doble.
-    async fetchEstado() {
+    // Es solo para la estimación: si no contesta enseguida, se analiza sin ella.
+    async fetchEstado(signal) {
+        const controller = new AbortController();
+        const abortar = () => controller.abort();
+        const timeout = setTimeout(abortar, 2000);
+        if (signal) signal.addEventListener("abort", abortar, {once: true});
         try {
-            this.estado = await (await fetch("/estado_cola")).json();
+            this.estado = await (await fetch("/estado_cola", {signal: controller.signal})).json();
         } catch (e) {
             this.estado = null;
+        } finally {
+            clearTimeout(timeout);
+            if (signal) signal.removeEventListener("abort", abortar);
         }
+        if (signal && signal.aborted) throw new DOMException("Análisis cancelado", "AbortError");
     },
 
     begin(units) {
@@ -3622,60 +3906,110 @@ function buildComment(item, paragraphText, paragraphIndex, paragraphstart){
     };
 }
 
-function getUpdatedIndex(comment) {
-    const paragraphs = quill.root.querySelectorAll(BLOCK_SELECTOR);
+// Texto del editor con un carácter por cada posición de Quill. getText() se salta los objetos
+// incrustados (imágenes, vídeos, tablas) y todo lo que va detrás queda desplazado.
+function getTextoConIncrustados(index = 0, length = quill.getLength() - index) {
+    return quill.getContents(index, length).ops
+        .map(op => typeof op.insert === "string" ? op.insert : "\uFFFC")
+        .join("");
+}
 
-    let visibleIndex = 1;
+// Texto de un párrafo tal como se envía a analizar (sin U+200B, sin imágenes y sin espacios en los extremos)
+// y la posición en el editor de cada uno de sus caracteres
+function getTextoConPosiciones(p) {
+    const blot = Quill.find(p);
+    let posicion = quill.getIndex(blot);
+    let texto = "";
+    let posiciones = [];
 
-    for (let p of paragraphs) {
-        const text = p.textContent.replace(/\u200B/g, "").trim();
-        if (!text) continue;
-
-        if (visibleIndex === comment.paragraph) {
-            const blot = Quill.find(p);
-            const start = quill.getIndex(blot);
-
-            // ✅ 1. Intento robusto por texto original
-            if (comment.original) {
-                const idx = text.indexOf(comment.original);
-                if (idx !== -1) {
-                    return start + idx;
-                }
-            }
-
-            // ✅ 2. Fallback por posición relativa
-            if (comment.localIndex != null) {
-                return start + comment.localIndex;
-            }
+    quill.getContents(posicion, blot.length() - 1).ops.forEach(op => {
+        if (typeof op.insert !== "string") {
+            posicion++;
+            return;
         }
+        for (let i = 0; i < op.insert.length; i++) {
+            if (op.insert[i] !== "\u200B") {
+                texto += op.insert[i];
+                posiciones.push(posicion);
+            }
+            posicion++;
+        }
+    });
 
-        visibleIndex++;
+    const recortados = texto.length - texto.trimStart().length;
+    texto = texto.trim();
+    posiciones = posiciones.slice(recortados, recortados + texto.length);
+    return {texto, posiciones};
+}
+
+// Posición en el editor del primer carácter que se envía a analizar
+function getInicioTexto(p) {
+    return getTextoConPosiciones(p).posiciones[0];
+}
+
+// Aparición de un fragmento más cercana a la posición prevista, o -1 si no está
+function buscarMasCercano(texto, fragmento, previsto) {
+    let mejor = -1;
+    let i = texto.indexOf(fragmento);
+    while (i !== -1) {
+        if (mejor === -1 || Math.abs(i - previsto) < Math.abs(mejor - previsto)) mejor = i;
+        i = texto.indexOf(fragmento, i + 1);
+    }
+    return mejor;
+}
+
+// Dónde está ahora en el editor lo que señala el comentario
+function getUpdatedRange(comment) {
+    const parrafo = getVisibleParagraphs()[comment.paragraph - 1];
+    if (!parrafo) return {index: null, length: 0};
+
+    const {texto, posiciones} = getTextoConPosiciones(parrafo.node);
+    let inicio = comment.localIndex;
+
+    // ✅ 1. Intento robusto por texto original
+    if (comment.original) {
+        const idx = buscarMasCercano(texto, comment.original, comment.localIndex || 0);
+        if (idx !== -1) inicio = idx;
     }
 
-    return null;
+    // ✅ 2. Fallback por posición relativa
+    if (inicio == null || inicio < 0 || inicio >= posiciones.length) return {index: null, length: 0};
+
+    const ultimo = Math.min(inicio + comment.length, posiciones.length) - 1;
+    if (ultimo < inicio) return {index: posiciones[inicio], length: 0};
+    return {index: posiciones[inicio], length: posiciones[ultimo] + 1 - posiciones[inicio]};
+}
+
+function getUpdatedIndex(comment) {
+    return getUpdatedRange(comment).index;
 }
 
 
 function getUpdatedSentenceIndex(comment) {
-    const paragraphs = quill.root.querySelectorAll(BLOCK_SELECTOR    );
+    const parrafo = getVisibleParagraphs()[comment.paragraph - 1];
+    if (!parrafo) return null;
 
-    let visibleIndex = 1;
+    const indice = getTextoConPosiciones(parrafo.node)
+        .posiciones[comment.inicioFrase - comment.paragraphStart];
+    return indice === undefined ? null : indice;
+}
 
-    for (const p of paragraphs) {
-        const text = p.textContent.replace(/\u200B/g, "").trim();
-        if (!text) continue;
+// Busca la oración del comentario en el texto actual de su párrafo, que puede haber cambiado desde el análisis.
+// Devuelve null si ya no está, o si contiene una imagen que se perdería al sustituirla.
+function localizarOracion(comment) {
+    const parrafo = getVisibleParagraphs()[comment.paragraph - 1];
+    const oracion = (comment.oracion || "").replace(/\u200B/g, "").trim();
+    if (!parrafo || !oracion) return null;
 
-        if (visibleIndex === comment.paragraph) {
-            const blot = Quill.find(p);
-            const paragraphStart = quill.getIndex(blot);
+    const {texto, posiciones} = getTextoConPosiciones(parrafo.node);
+    const previsto = getUpdatedSentenceIndex(comment);
+    const inicio = buscarMasCercano(texto, oracion, previsto === null ? 0 : posiciones.indexOf(previsto));
+    if (inicio === -1) return null;
 
-            return paragraphStart + (comment.inicioFrase - comment.paragraphStart);
-        }
-
-        visibleIndex++;
-    }
-
-    return null;
+    const index = posiciones[inicio];
+    const length = posiciones[inicio + oracion.length - 1] + 1 - index;
+    const incrustados = quill.getContents(index, length).ops.some(op => typeof op.insert !== "string");
+    return incrustados ? null : {index, length};
 }
 function showIntentionalityModal() {
 
@@ -3801,7 +4135,7 @@ async function handleHighlightedWordClick(event) {
 
     modal.style.display = "block";
     const criterion = document.getElementById("suggestionCriterion");
-    criterion.textContent = `(${comment.text})`;
+    criterion.textContent = comment.text;
     console.log(comment);
     await generateSuggestion(comment);
 }
@@ -3831,27 +4165,16 @@ async function handleContextMenu(event) {
     const comment = comments.find( c => {
         if (c.name!==activeType) return false;
         if (c.suggestion!=="true") return false;
-        const start = getUpdatedIndex(c);
-        const end = start + c.length;
+        const {index: start, length} = getUpdatedRange(c);
+        if (start === null) return false;
+        const end = start + length;
         return index >= start && index < end;
     }
     );
     if (!comment) return;
 
 
-    // Criterios que permiten sugerencia
-    const criteriosConSugerencia = [
-        "baul",
-        "lexFrec",
-        "extranjerismo",
-        "ambiguo",
-        "tecnicismo",
-        "coloquialismo",
-        "vulgarismo",
-        "largas"
-    ];
-
-    if (!criteriosConSugerencia.includes(comment.name)) {
+    if (!CRITERIOS_CON_SUGERENCIA.includes(comment.name)) {
         return;
     }
 
@@ -3868,19 +4191,9 @@ generateOption.addEventListener("click", async () => {
     if (!selectedComment)
         return;
 
-    currentModalComment = selectedComment;
-
-    modal.style.display = "block";
-
-    document.getElementById("suggestionCriterion").textContent =
-        `(${selectedComment.text})`;
-
     menu.style.display = "none";
 
-    suggestedTextArea.innerHTML = "";
-    originalTextArea.textContent = selectedComment.oracion;
-
-    await generateSuggestion(selectedComment);
+    await abrirSugerencia(selectedComment);
 });
 
 document.addEventListener("click", () => {
@@ -3899,9 +4212,10 @@ function highlightSuggestedSentence(original, suggested, oldWord) {
     return diffWords(original, suggested).suggested;
 }
 
+// Devuelve HTML: las palabras se escapan aquí, después de partir el texto y antes de compararlas
 function diffWords(oldText, newText) {
-    const oldWords = oldText.split(/\s+/);
-    const newWords = newText.split(/\s+/);
+    const oldWords = escaparHTML(oldText).split(/\s+/);
+    const newWords = escaparHTML(newText).split(/\s+/);
 
     const m = oldWords.length;
     const n = newWords.length;
@@ -3996,7 +4310,10 @@ async function generarTablaSeleccion() {
         });
 
         if (!response.ok) {
-            throw new Error(`Error HTTP: ${response.status}`);
+            const mensaje = await leerErrorServidor(response, "No se ha podido generar la tabla. Prueba en otro momento.");
+            console.error("Error generando tabla:", response.status, mensaje);
+            alert(`${mensaje}\n\nTu texto sigue intacto.`);
+            return;
         }
 
         const data = await response.json();
@@ -4050,8 +4367,9 @@ async function generarTablaSeleccion() {
 
     } catch (error) {
         console.error("Error generando tabla:", error);
-        alert("Ha ocurrido un error al generar la tabla.");
+        alert("Ha ocurrido un error al generar la tabla.\n\nTu texto sigue intacto.");
     } finally {
+        insertingTable = false;
         loadingOverlay.classList.remove("active");
     }
 }
@@ -4158,9 +4476,9 @@ function clearSpellcheck() {
 }
 
 async function checkSpelling() {
-    const texto = quill.getText();
+    const texto = getTextoConIncrustados();
 
-    if (!texto.trim()) {
+    if (!quill.getText().trim()) {
         clearSpellcheck();
         return;
     }
@@ -4187,6 +4505,9 @@ async function checkSpelling() {
         }
 
         const data = await response.json();
+
+        // Si se ha seguido escribiendo, las posiciones ya no corresponden: habrá otra petición en camino
+        if (getTextoConIncrustados() !== texto) return;
 
         spellcheckMatches = data.matches || [];
         renderSpellcheck(spellcheckMatches);
@@ -4275,3 +4596,288 @@ function clearTableHighlights() {
 }
 
  */
+
+// ===== Tarjetas, ayuda inicial y accesibilidad =====
+
+// Criterios que permiten sugerencia
+const CRITERIOS_CON_SUGERENCIA = [
+    "baul",
+    "lexFrec",
+    "extranjerismo",
+    "ambiguo",
+    "tecnicismo",
+    "coloquialismo",
+    "vulgarismo",
+    "largas"
+];
+
+const NOMBRES_CATEGORIA = {
+    "morfosintaxis": "Morfosintáctico",
+    "léxico-semántico": "Léxico-semántico",
+    "pragmático-discursivo": "Pragmático-discursivo",
+    "legibility": "Accesibilidad",
+    "estadistica": "Estadísticas"
+};
+
+// Abre el modal de sugerencia; lo usan el clic derecho y el botón de la tarjeta
+async function abrirSugerencia(comment) {
+    currentModalComment = comment;
+
+    modal.style.display = "block";
+
+    document.getElementById("suggestionCriterion").textContent =
+        comment.text;
+
+    suggestedTextArea.innerHTML = "";
+    originalTextArea.textContent = comment.oracion;
+
+    await generateSuggestion(comment);
+}
+
+// Categoría en texto, cabecera accionable con el teclado y botón «Ver sugerencia»
+function completarTarjeta(div, title, desc, group, abierta) {
+    const first = group[0];
+
+    const etiqueta = document.createElement("span");
+    etiqueta.className = "comment-category";
+    etiqueta.textContent = NOMBRES_CATEGORIA[first.type] || "";
+    // Cuántas veces aparece; lo global y las estadísticas se refieren a todo el texto
+    if (group.length > 1 && !first.global && first.type !== "estadistica") {
+        const veces = document.createElement("span");
+        veces.className = "comment-count";
+        veces.textContent = `${group.length} veces`;
+        etiqueta.append(veces);
+    }
+    title.prepend(etiqueta);
+
+    const clave = `${first.type}|${first.name}|${first.text}`;
+    desc.id = `desc-${document.querySelectorAll("#commentsList .comment-item").length}`;
+    title.dataset.clave = clave;
+    title.tabIndex = 0;
+    title.setAttribute("role", "button");
+    title.setAttribute("aria-expanded", String(abierta));
+    title.setAttribute("aria-controls", desc.id);
+    if (commentsLocked) title.setAttribute("aria-disabled", "true");
+
+    title.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        title.click();
+    });
+    // Al abrir o cerrar se repinta la lista: se devuelve el foco a la misma cabecera
+    title.addEventListener("click", () => setTimeout(() => {
+        enfocarTarjeta(clave);
+        // Al abrirla, que se vea la explicación aunque estuviera al final del panel
+        const cabecera = document.activeElement;
+        if (cabecera.getAttribute("aria-expanded") === "true") {
+            cabecera.closest(".comment-item").scrollIntoView({ block: "start" });
+        }
+    }, 0));
+
+    if (abierta) {
+        const bloque = crearBloqueSugerencia(group);
+        if (bloque) div.insertBefore(bloque, desc);
+    }
+}
+
+// Botones de categoría con su número de tarjetas. Cambian #filterType, que sigue siendo el filtro real.
+function pintarCategorias(visibles, tipoActivo, parrafo) {
+    const barra = document.getElementById("categorias");
+    const conFoco = barra.contains(document.activeElement) ? document.activeElement.dataset.tipo : null;
+    const tarjetas = {};
+    visibles
+        .filter(c => parrafo === "all"
+            ? c.type !== "estadistica" || c.global
+            : c.paragraph === Number(parrafo))
+        .forEach(c => {
+            const clave = c.type === "estadistica" ? c.text : (c.name || c.text);
+            (tarjetas[c.type] = tarjetas[c.type] || new Set()).add(clave);
+        });
+    const total = Object.values(tarjetas).reduce((suma, claves) => suma + claves.size, 0);
+
+    barra.innerHTML = "";
+    [["todos", "Todos"], ...Object.entries(NOMBRES_CATEGORIA)].forEach(([tipo, nombre]) => {
+        const boton = document.createElement("button");
+        boton.type = "button";
+        boton.className = "categoria-btn";
+        boton.dataset.tipo = tipo;
+        boton.setAttribute("aria-pressed", String(tipo === tipoActivo));
+        const cuenta = document.createElement("span");
+        cuenta.className = "categoria-cuenta";
+        cuenta.textContent = tipo === "todos" ? total : (tarjetas[tipo] ? tarjetas[tipo].size : 0);
+        boton.append(nombre, " ", cuenta);
+        boton.addEventListener("click", () => {
+            const filtro = document.getElementById("filterType");
+            filtro.value = tipo;
+            filtro.dispatchEvent(new Event("change"));
+        });
+        barra.append(boton);
+        if (tipo === conFoco) boton.focus();
+    });
+}
+
+function enfocarTarjeta(clave) {
+    const cabecera = [...document.querySelectorAll("#commentsList .comment-title")]
+        .find(t => t.dataset.clave === clave);
+    if (cabecera) cabecera.focus();
+    return Boolean(cabecera);
+}
+
+function crearBloqueSugerencia(group) {
+    // Las mismas condiciones que en el clic derecho (que no funciona dentro de las tablas)
+    const candidatos = group.filter(c =>
+        c.suggestion === "true" &&
+        CRITERIOS_CON_SUGERENCIA.includes(c.name) &&
+        !c.global && !c.table && c.oracion);
+    if (candidatos.length === 0) return null;
+
+    const bloque = document.createElement("div");
+    bloque.className = "comment-suggestion";
+    bloque.addEventListener("click", e => e.stopPropagation());
+
+    let selector = null;
+    if (candidatos.length > 1) {
+        selector = document.createElement("select");
+        selector.setAttribute("aria-label", "Fragmento del que quieres ver la sugerencia");
+        candidatos.forEach((c, i) => {
+            const texto = c.palabra || c.oracion;
+            const corto = texto.length > 40 ? texto.slice(0, 40) + "…" : texto;
+            selector.add(new Option(`${corto} (párrafo ${c.paragraph})`, i));
+        });
+        bloque.appendChild(selector);
+    }
+
+    const boton = document.createElement("button");
+    boton.type = "button";
+    boton.className = "ver-sugerencia-btn";
+    boton.textContent = "Ver sugerencia";
+    boton.disabled = commentsLocked;
+    boton.addEventListener("click", () =>
+        abrirSugerencia(candidatos[selector ? Number(selector.value) : 0]));
+    bloque.appendChild(boton);
+
+    return bloque;
+}
+
+// Los tres pasos iniciales se ven mientras no haya análisis ni comentarios
+function actualizarAyudaInicial() {
+    document.getElementById("ayudaInicial").hidden =
+        analysisPerformed || comments.length > 0;
+}
+new MutationObserver(actualizarAyudaInicial)
+    .observe(document.getElementById("commentsList"), { childList: true });
+
+// Tab sale del editor; al principio de un elemento de lista sigue cambiando la sangría
+function liberarTabulador() {
+    const TAB = 9;
+    const atajos = quill.keyboard.bindings;
+    atajos[TAB] = (atajos[TAB] || []).filter(a => a.shiftKey || a.format);
+}
+liberarTabulador();
+
+// Nombres accesibles de lo que Quill crea a partir de los <select> de la barra
+function etiquetarEditor() {
+    quill.root.setAttribute("role", "textbox");
+    quill.root.setAttribute("aria-multiline", "true");
+    quill.root.setAttribute("aria-label", "Texto que quieres analizar");
+    [["ql-size", "Tamaño de letra"], ["ql-header", "Tipo de texto"]].forEach(([clase, nombre]) => {
+        const etiqueta = document.querySelector(`#toolbar .ql-picker.${clase} .ql-picker-label`);
+        if (etiqueta) etiqueta.setAttribute("aria-label", nombre);
+    });
+}
+etiquetarEditor();
+
+// El botón de intención muestra la elegida; se actualiza al cerrar su ventana
+function mostrarIntencion() {
+    const nombres = AVAILABLE_INTENTIONS
+        .filter(o => textIntentions.includes(o.value))
+        .map(o => o.label);
+    document.getElementById("intencionActual").textContent = nombres.length === 0
+        ? "Elegir intención"
+        : `Intención: ${nombres[0]}${nombres.length > 1 ? ` +${nombres.length - 1}` : ""}`;
+    document.getElementById("intentionalityConfigBtn").title =
+        nombres.length === 0 ? "Elegir la intención del texto" : `Intención del texto: ${nombres.join(", ")}`;
+}
+new MutationObserver(mostrarIntencion)
+    .observe(document.getElementById("intentionalityModal"), { attributes: true, attributeFilter: ["style"] });
+mostrarIntencion();
+
+// Foco y teclado de los modales. Se observa su estilo porque se abren y cierran desde varios sitios.
+function prepararModal(id, idBotonCerrar) {
+    const ventana = document.getElementById(id);
+    const dialogo = ventana.querySelector('[role="dialog"]');
+    const estaAbierto = () => getComputedStyle(ventana).display !== "none";
+    let abierto = false;
+    let origen = null;
+    let claveTarjeta = null;
+
+    new MutationObserver(() => {
+        if (estaAbierto() === abierto) return;
+        abierto = !abierto;
+        if (abierto) {
+            origen = document.activeElement;
+            const tarjeta = origen && origen.closest(".comment-item");
+            claveTarjeta = tarjeta ? tarjeta.querySelector(".comment-title").dataset.clave : null;
+            dialogo.focus();
+            return;
+        }
+        if (origen && origen !== document.body && origen.isConnected) {
+            origen.focus();
+        } else if (!claveTarjeta || !enfocarTarjeta(claveTarjeta)) {
+            document.getElementById("feedbackModeBtn").focus();
+        }
+    }).observe(ventana, { attributes: true, attributeFilter: ["style"] });
+
+    document.addEventListener("keydown", (e) => {
+        if (!abierto) return;
+        // Mientras se genera la sugerencia la capa de espera bloquea el ratón; también el teclado
+        if (getComputedStyle(document.getElementById("suggestionOverlay")).display !== "none") {
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+        }
+        if (e.key === "Escape") {
+            e.preventDefault();
+            document.getElementById(idBotonCerrar).click();
+            return;
+        }
+        if (e.key !== "Tab") return;
+        const enfocables = [...dialogo.querySelectorAll("button, input, select, a[href]")]
+            .filter(el => !el.disabled && el.offsetParent !== null);
+        if (enfocables.length === 0) return;
+        const primero = enfocables[0];
+        const ultimo = enfocables[enfocables.length - 1];
+        const actual = document.activeElement;
+        if (e.shiftKey && (actual === primero || !enfocables.includes(actual))) {
+            e.preventDefault();
+            ultimo.focus();
+        } else if (!e.shiftKey && (actual === ultimo || !dialogo.contains(actual))) {
+            e.preventDefault();
+            primero.focus();
+        }
+    }, true);
+}
+prepararModal("suggestionModal", "closeModalBtn");
+prepararModal("intentionalityModal", "cancelIntentionalityBtn");
+
+// El porcentaje se expone en la barra; así el lector de pantalla no lo anuncia a cada paso
+new MutationObserver(() => {
+    const barra = document.getElementById("progressBar");
+    barra.parentElement.setAttribute("aria-valuenow", parseInt(barra.style.width, 10) || 0);
+}).observe(document.getElementById("progressBar"), { attributes: true, attributeFilter: ["style"] });
+
+// Quitar o poner resaltados lleva el foco al editor: se devuelve al control que se estaba usando
+["toggleHighlight", "filterType", "filterParagraph"].forEach(id => {
+    const control = document.getElementById(id);
+    control.addEventListener("change", (e) => {
+        if (e.isTrusted) setTimeout(() => control.focus(), 0);
+    });
+});
+
+// Al cambiar el ancho del editor (girar la tableta, mover el panel) se recolocan subrayados y números
+new ResizeObserver(() => {
+    if (typeof spellcheckMatches !== "undefined" && spellcheckMatches) {
+        renderSpellcheck(spellcheckMatches);
+    }
+    numbers.scrollTop = quill.root.scrollTop;
+}).observe(quill.root);

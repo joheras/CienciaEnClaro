@@ -1,7 +1,9 @@
 import copy
 import threading
 import uuid
+from bisect import bisect_left
 from collections import OrderedDict
+from concurrent.futures import Future
 
 import functools
 import json
@@ -16,6 +18,7 @@ import uvicorn
 import asyncio
 
 import dspy
+import nltk
 # Importamos los módulos
 from modules.morfosintaxis import *
 from modules.lexsem import *
@@ -39,6 +42,12 @@ spell = SpellChecker(language="es")
 #    if lexema.is_alpha
 #]
 #spell.word_frequency.load_words(vocabulario_spacy)
+
+# Datos con los que nltk separa las oraciones. Solo se descargan si faltan: así arranca también sin conexión.
+try:
+    nltk.data.find("tokenizers/punkt_tab")
+except LookupError:
+    nltk.download("punkt_tab")
 
 app = FastAPI()
 estimador = EstimadorEspera()
@@ -111,9 +120,136 @@ async def root():
 # Servir estáticos
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
+def conversor_utf16(texto):
+    """Devuelve una función que pasa una posición de texto en Python a la del navegador. Python cuenta puntos
+    de código y JavaScript unidades UTF-16, donde un emoji y otros caracteres poco habituales ocupan dos."""
+    if not texto or max(texto) <= "\uffff":
+        return lambda posicion: posicion
+    dobles = [i for i, caracter in enumerate(texto) if caracter > "\uffff"]
+    return lambda posicion: posicion + bisect_left(dobles, posicion)
+
+
+def longitud_utf16(texto):
+    return conversor_utf16(texto)(len(texto))
+
+
+def posiciones_a_utf16(comentarios, texto):
+    """Convierte las posiciones de los comentarios, que deben ser relativas a texto."""
+    convertir = conversor_utf16(texto)
+    for comentario in comentarios:
+        for campo in ("start", "end", "inicioFrase"):
+            if isinstance(comentario.get(campo), int):
+                comentario[campo] = convertir(comentario[campo])
+
+
+def localizar_frases(texto):
+    """Oraciones de nltk con su posición real en texto: entre dos oraciones puede haber varios espacios."""
+    cursor = 0
+    for frase in nltk.sent_tokenize(texto, language="spanish"):
+        inicio = texto.find(frase, cursor)
+        if inicio == -1:
+            inicio = cursor
+        cursor = inicio + len(frase)
+        yield inicio, frase
+
+
+class PeticionInvalida(Exception):
+    """El cuerpo de la petición no tiene la forma esperada."""
+
+
+@app.exception_handler(PeticionInvalida)
+async def responder_peticion_invalida(request: Request, exc: PeticionInvalida):
+    return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+async def leer_json(request: Request):
+    try:
+        data = await request.json()
+    except (ValueError, RecursionError):
+        raise PeticionInvalida("El cuerpo de la petición no es un JSON válido.")
+    if not isinstance(data, dict):
+        raise PeticionInvalida("El cuerpo de la petición debe ser un objeto JSON.")
+    return data
+
+
+def campo_texto(data, campo):
+    valor = data.get(campo)
+    if not isinstance(valor, str):
+        raise PeticionInvalida(f"Falta el campo «{campo}» o no es un texto.")
+    # Una selección puede cortar un emoji por la mitad, y ese medio carácter no se puede codificar al responder
+    return re.sub("[\ud800-\udfff]", "\ufffd", valor)
+
+
+def campo_intencionalidad(data):
+    fin = data.get("intencionalidad")
+    if isinstance(fin, str) or (isinstance(fin, list) and all(isinstance(f, str) for f in fin)):
+        return fin
+    raise PeticionInvalida("Falta el campo «intencionalidad» o no es una lista de textos.")
+
+
+MAX_CANDIDATOS = 8
+_TILDES = str.maketrans("áéíóú", "aeiou")
+_VOCAL_CON_TILDE = dict(zip("aeiou", "áéíóú"))
+
+# Direcciones web, correos y siglas con puntos (EE.UU.): ni sus palabras ni su puntuación se corrigen.
+# Un dominio sin http ni www solo se reconoce si no puede ser una frase sin espacio tras el punto («fin.es»).
+_NO_CORREGIR = re.compile(
+    r"(?:https?://|www\.)[^\s<>«»\"]*[^\s<>«»\".,;:!?()]"
+    r"|(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
+    r"|(?<![\w.-])[\w-]+(?:\.[\w-]+)*\.(?:com|org|net|edu|gov|eu|info)\b(?:/[^\s<>«»\"]*[^\s<>«»\".,;:!?()])?"
+    r"|(?<![\w.-])[\w-]+(?:\.[\w-]+)+\.es\b(?:/[^\s<>«»\"]*[^\s<>«»\".,;:!?()])?"
+    r"|\b(?:[A-ZÁÉÍÓÚÜÑ]{1,2}\.)+[A-ZÁÉÍÓÚÜÑ]{1,2}\b",
+)
+
+
+def _lema_conocido(palabra):
+    doc = nlp(palabra)
+    return bool(doc) and bool(spell.known([doc[0].lemma_.lower()]))
+
+
+def _variantes_de_tilde(palabra):
+    """Formas válidas que solo se diferencian de palabra en las tildes: habian -> habían."""
+    base = palabra.translate(_TILDES)
+    formas = {base} | {base[:i] + _VOCAL_CON_TILDE[c] + base[i + 1:]
+                       for i, c in enumerate(base) if c in _VOCAL_CON_TILDE}
+    formas.discard(palabra)
+    return {forma for forma in formas if spell.known([forma]) or _lema_conocido(forma)}
+
+
+def _revisar_palabra(palabra):
+    """Devuelve None si la palabra (en minúsculas) es correcta, o la lista de candidatos para corregirla."""
+    # Comprobar la palabra completa
+    if spell.known([palabra]):
+        return None
+
+    # Si el lema es conocido, la forma puede ser una variante morfológica válida
+    doc = nlp(palabra)
+    if not doc or doc[0].morph.get("VerbForm") == ["Part"] or _lema_conocido(palabra):
+        return None
+
+    # Si ni la palabra ni su lema son conocidos, la consideramos posible error. Buscar a dos letras de
+    # distancia es lo más lento, y si basta con poner una tilde no hace falta.
+    tildes = _variantes_de_tilde(palabra)
+    if tildes:
+        candidatos = tildes | set(spell.known(spell.edit_distance_1(palabra)))
+    else:
+        candidatos = spell.candidates(palabra) or set()
+    sin_tildes = palabra.translate(_TILDES)
+    return sorted(candidatos, key=lambda c: (c.translate(_TILDES) != sin_tildes, -spell[c], c))[:MAX_CANDIDATOS]
+
+
+def revisar_palabra(palabra):
+    """Como _revisar_palabra, pero cada palabra se busca una sola vez: el navegador envía el texto entero
+    cada vez que se deja de escribir."""
+    return _cache_palabras.obtener(palabra, lambda: _revisar_palabra(palabra))
+
+
 @app.post("/spellcheck")
 def spellcheck(data: dict):
-    texto = data.get("texto", "")
+    texto = campo_texto(data, "texto")
+    utf16 = conversor_utf16(texto)
+    # Lo que no se corrige se tapa con ceros, que conservan las posiciones y no dan ningún aviso
+    texto = _NO_CORREGIR.sub(lambda m: "0" * len(m.group()), texto)
 
     matches = []
 
@@ -121,44 +257,22 @@ def spellcheck(data: dict):
     for match in re.finditer(r"\b[\wáéíóúüñÁÉÍÓÚÜÑ]+\b", texto):
         palabra = match.group()
 
-        if palabra.isdigit():
+        # Ni números y fórmulas (CO2, 10km) ni siglas en mayúsculas (OMS)
+        if any(c.isdigit() for c in palabra) or (len(palabra) > 1 and palabra.isupper()):
             continue
 
-        palabra_lower = palabra.lower()
-
-        # Comprobar la palabra completa
-        if palabra_lower in spell.known([palabra_lower]):
+        # Sin candidatos suele ser un término correcto que falta en el diccionario («fotosíntesis»): no se marca
+        candidatos = revisar_palabra(palabra.lower())
+        if not candidatos:
             continue
 
-        # Obtener el lema con spaCy
-        doc = nlp(palabra_lower)
-
-        if not doc:
-            continue
-
-        token = doc[0]
-        lema = token.lemma_.lower()
-
-        if token.morph.get("VerbForm") == ["Part"]:
-            continue
-
-        # Si el lema es conocido, la forma puede ser una
-        # variante morfológica válida
-        if lema in spell.known([lema]):
-            continue
-
-        # Si ni la palabra ni su lema son conocidos,
-        # la consideramos posible error
-        candidatos = spell.candidates(palabra_lower)
-
-        if candidatos:
-            matches.append({
-                "offset": match.start(),
-                "length": len(palabra),
-                "tipo": "ortografia",
-                "mensaje": f"Posible error ortográfico: {palabra}",
-                "replacements": list(candidatos)
-            })
+        matches.append({
+            "offset": match.start(),
+            "length": len(palabra),
+            "tipo": "ortografia",
+            "mensaje": f"Posible error ortográfico: {palabra}",
+            "replacements": candidatos
+        })
 
     # -------------------------------------------------
     # PUNTUACIÓN
@@ -167,6 +281,10 @@ def spellcheck(data: dict):
     # Espacio antes de , . ; : ! ?
     for match in re.finditer(r"\s+[,.!?;:]", texto):
         signo = match.group().strip()
+
+        # Unos puntos suspensivos sí pueden ir tras un espacio: «y entonces ...»
+        if texto.startswith("...", match.end() - 1):
+            continue
 
         # El rango que subrayamos será solo el espacio
         offset = match.start()
@@ -199,6 +317,11 @@ def spellcheck(data: dict):
             "mensaje": f"Debe haber un espacio después de «{signo}»",
             "replacements": []
         })
+
+    for m in matches:
+        inicio = utf16(m["offset"])
+        m["length"] = utf16(m["offset"] + m["length"]) - inicio
+        m["offset"] = inicio
 
     return {"matches": matches}
 
@@ -260,9 +383,9 @@ def analizar_parrafo(jev,texto, inicioParrafo, texto_completo=None):
 
 @app.post("/analyse_document")
 async def analyse_document(request: Request):
-    data = await request.json()
-    texto = data['texto']
-    fin = data["intencionalidad"]
+    data = await leer_json(request)
+    texto = campo_texto(data, "texto")
+    fin = campo_intencionalidad(data)
     unidades = 0 if globales_en_cache(texto, fin) else unidades_documento(texto)
     return await respuesta_con_latido(unidades, analizar_documento, texto, fin)
 
@@ -273,9 +396,11 @@ def analizar_documento(texto, fin):
 @app.post("/analyse_paragraph")
 async def analyse_paragraph(request: Request):
     """ Dado un párrafo devuelve un resumen de dicho párrafo con los índices que no cumplen las características deseadas"""
-    data = await request.json()
-    texto = data['parrafo']
-    inicioParrafo = data['start']
+    data = await leer_json(request)
+    texto = campo_texto(data, "parrafo")
+    inicioParrafo = data.get("start")
+    if type(inicioParrafo) is not int:
+        raise PeticionInvalida("Falta el campo «start» o no es un número entero.")
     unidades = 0 if parrafo_en_cache(texto) else unidades_parrafo(texto)
     return await respuesta_con_latido(unidades, analizar_parrafo_cacheado, jev, texto, inicioParrafo)
 
@@ -284,10 +409,9 @@ async def analyse_paragraph(request: Request):
 @app.post("/analyse_text")
 async def analyse_text(request: Request):
     """ Dado un texto devuelve un resumen de dicho texto con los índices que no cumplen las características deseadas"""
-    data = await request.json()
-    texto = data.get("text", "")
-    fin = data["intencionalidad"]
-
+    data = await leer_json(request)
+    texto = campo_texto(data, "text")
+    fin = campo_intencionalidad(data)
 
     unidades = sum(unidades_parrafo(p) for p in dividir_parrafos(texto)) + unidades_documento(texto)
     return await respuesta_con_latido(unidades, analizar_texto, texto, fin)
@@ -304,7 +428,7 @@ def analizar_texto(texto, fin):
             "comentarios": data_parrafo["comentarios"],
             "stats": data_parrafo["stats"]
         }
-        inicio = inicio + len(parrafo) + 1 # +1 por el salto de línea
+        inicio = inicio + longitud_utf16(parrafo) + 1 # +1 por el salto de línea
     resultados["global"] = {
         #"comentarios": stadistics_text(texto),
         "comentarios": globales(texto, fin),
@@ -319,7 +443,6 @@ def morfosintaxis_paragraph(texto, inicioParrafo, evaluaciones_llm=None):
     parrafos_llm = evaluaciones_llm.get('parrafo', []) if evaluaciones_llm else []
     if texto != '\n' and texto!='':
         finParrafo = inicioParrafo + len(texto)
-        inicioFrase = inicioParrafo
 
         parrafoCorto = parrafo_corto(texto)
         if parrafoCorto[0]:
@@ -467,12 +590,13 @@ def morfosintaxis_paragraph(texto, inicioParrafo, evaluaciones_llm=None):
             }
             result.append(resumen)
 
-        frases = nltk.sent_tokenize(texto, language="spanish")
+        frases = list(localizar_frases(texto))
 
         CHUNK_SIZE = 2 # Procesamos 5 frases por vez
         for i in range(0, len(frases), CHUNK_SIZE):
             chunk = frases[i:i+CHUNK_SIZE]
-            for frase in chunk:
+            for posicion, frase in chunk:
+                inicioFrase = inicioParrafo + posicion
                 finFrase = inicioFrase + len(frase)
                 oracionLarga = oracion_larga(frase)
                 if oracionLarga[0]:
@@ -597,8 +721,6 @@ def morfosintaxis_paragraph(texto, inicioParrafo, evaluaciones_llm=None):
                         "suggestion": "false"
                     }
                     result.append(resumen)
-
-                inicioFrase = finFrase + 1  # Para seguir en la siguiente frase
 
     return result
 
@@ -959,8 +1081,6 @@ def pragdisc_paragraph(texto, inicioParrafo, evaluaciones_llm=None):
     """ Dado un párrafo devuelve un resumen de dicho párrafo con los índices pragmático-discursivos que no cumplen las características deseadas"""
     result = []
     finParrafo = inicioParrafo + len(texto)
-    frases = nltk.sent_tokenize(texto, language="spanish")
-    inicioFrase = inicioParrafo
 
     oraciones_llm = evaluaciones_llm.get('oracion', []) if evaluaciones_llm else []
 
@@ -1018,8 +1138,8 @@ def pragdisc_paragraph(texto, inicioParrafo, evaluaciones_llm=None):
         }
         result.append(resumen)
 
-    for frase in frases:
-        finFrase = inicioFrase + len(frase)
+    for posicion, frase in localizar_frases(texto):
+        inicioFrase = inicioParrafo + posicion
 
         puntuacion = conectores_punt(frase)
         if puntuacion:
@@ -1034,7 +1154,6 @@ def pragdisc_paragraph(texto, inicioParrafo, evaluaciones_llm=None):
             "suggestion": "false"
             }
             result.append(resumen)
-        inicioFrase = finFrase + 1
 
     return result
 
@@ -1073,7 +1192,7 @@ def legibility_paragraph(texto, inicioParrafo, evaluaciones_llm=None):
         }
         result.append(resumen)
     szigrisztPazos = indice_szigriszt_pazos(texto)
-    if szigrisztPazos[0]<50 and szigrisztPazos!=0:
+    if szigrisztPazos[0]<50 and szigrisztPazos[0]!=0:
         resumen = {
             "id": str(uuid.uuid4()),
             "start": inicioParrafo,
@@ -1188,20 +1307,23 @@ def legibility_text(texto):
 
 @app.post("/resumen")
 async def summary(request: Request):
-    data = await request.json()
-    data = data['text']
+    data = campo_texto(await leer_json(request), "text")
     caracteres = len(data)
     silabas = textstat.syllable_count(data, lang="es")
     palabras = textstat.lexicon_count(data, removepunct=True)
     frases = textstat.sentence_count(data)
 
+    def media(total, cantidad):
+        # Un texto vacío o con solo signos o emojis no tiene palabras
+        return str(round(total / cantidad, 2) if cantidad else 0)
+
     texto = "Número de caracteres: " + str(caracteres)
     texto = texto + '\n' + 'Número de sílabas: ' + str(silabas)
     texto = texto + '\n' + 'Número de palabras: ' + str(palabras)
     texto = texto + '\n' + 'Número de frases: ' + str(frases)
-    texto = texto + '\n' + 'Media de caracteres por palabra: ' + str(round(caracteres / palabras, 2))
-    texto = texto + '\n' + 'Media de sílabas por palabra: ' + str(round(silabas / palabras, 2))
-    texto = texto + '\n' + 'Media de palabras por frase: ' + str(round(palabras / frases, 2))
+    texto = texto + '\n' + 'Media de caracteres por palabra: ' + media(caracteres, palabras)
+    texto = texto + '\n' + 'Media de sílabas por palabra: ' + media(silabas, palabras)
+    texto = texto + '\n' + 'Media de palabras por frase: ' + media(palabras, frases)
     texto = texto + '\n' + "Índice de Fernández-Huerta: " + str(round(textstat.fernandez_huerta(data), 2))
 
     return JSONResponse(content=texto)
@@ -1362,34 +1484,53 @@ def llm_text(jev,texto, fin):
 
 class CacheLRU:
     """Diccionario con un tamaño máximo que, al llenarse, descarta lo usado hace más tiempo.
-    Seguro entre hilos."""
+    Seguro entre hilos. Si varios hilos piden a la vez la misma clave, solo la calcula el primero."""
 
     def __init__(self, maximo):
         self.maximo = maximo
         self._datos = OrderedDict()  # del menos al más reciente
+        self._en_curso = {}  # clave -> Future del cálculo que ya está haciendo otro hilo
         self._lock = threading.Lock()
 
     def __contains__(self, clave):
+        """True si pedir la clave no supone un cálculo nuevo: está guardada o se está calculando."""
         with self._lock:
-            return clave in self._datos
+            return clave in self._datos or clave in self._en_curso
 
-    def get(self, clave):
+    def obtener(self, clave, calcular):
+        """Devuelve el valor guardado o, si no está, el de calcular(). Si el cálculo falla no se guarda nada
+        y el error les llega también a los que esperaban; la siguiente petición lo vuelve a intentar.
+        Quien calcula ya tiene su hilo y no depende de los que esperan, así que no pueden bloquearse."""
         with self._lock:
-            if clave not in self._datos:
-                return None
-            self._datos.move_to_end(clave)
-            return self._datos[clave]
+            if clave in self._datos:
+                self._datos.move_to_end(clave)
+                return self._datos[clave]
+            futuro = self._en_curso.get(clave)
+            calcula_otro = futuro is not None
+            if not calcula_otro:
+                futuro = self._en_curso[clave] = Future()
+        if calcula_otro:
+            return futuro.result()
 
-    def put(self, clave, valor):
+        try:
+            valor = calcular()
+        except BaseException as e:
+            with self._lock:
+                del self._en_curso[clave]
+            futuro.set_exception(e)
+            raise
         with self._lock:
             self._datos[clave] = valor
-            self._datos.move_to_end(clave)
             if len(self._datos) > self.maximo:
                 self._datos.popitem(last=False)
+            del self._en_curso[clave]
+        futuro.set_result(valor)
+        return valor
 
 
 _cache_globales = CacheLRU(256)    # (texto, fin) -> análisis global
 _cache_parrafos = CacheLRU(2048)   # texto del párrafo -> análisis con posiciones relativas al párrafo
+_cache_palabras = CacheLRU(50000)  # palabra en minúsculas -> None si es correcta, o sus candidatos
 
 
 def parrafo_en_cache(texto):
@@ -1400,12 +1541,13 @@ def analizar_parrafo_cacheado(jev, texto, inicioParrafo):
     """Como analizar_parrafo, pero reutiliza el análisis si ese párrafo ya se analizó: al reanalizar un
     texto tras una corrección, solo cambia algún párrafo y el resto no necesita volver a pasar por la GPU.
     El resultado no depende de dónde esté el párrafo en el texto, así que se guarda calculado en la
-    posición 0 y se desplaza a inicioParrafo al servirlo."""
-    resultado = _cache_parrafos.get(texto)
-    if resultado is None:
+    posición 0, ya en UTF-16, y se desplaza a inicioParrafo (que el navegador envía en UTF-16) al servirlo."""
+    def calcular():
         resultado = analizar_parrafo(jev, texto, 0)
-        _cache_parrafos.put(texto, resultado)
-    copia = copy.deepcopy(resultado)
+        posiciones_a_utf16(resultado["comentarios"], texto)
+        return resultado
+
+    copia = copy.deepcopy(_cache_parrafos.obtener(texto, calcular))
     for comentario in copia["comentarios"]:
         comentario["id"] = str(uuid.uuid4())
         for campo in ("start", "end", "inicioFrase"):
@@ -1435,12 +1577,8 @@ def globales_en_cache(texto, fin):
 def globales(texto, fin):
     """Análisis global del texto. Se cachea porque el navegador lo pide cada vez que se analiza un párrafo,
     aunque el texto no haya cambiado, y es la parte más cara (el texto completo pasa por el modelo)."""
-    clave = _clave_globales(texto, fin)
-    resultado = _cache_globales.get(clave)
-    if resultado is None:
-        resultado = _calcular_globales(texto, fin)
-        _cache_globales.put(clave, resultado)
-    return _con_ids_nuevos(resultado)
+    return _con_ids_nuevos(
+        _cache_globales.obtener(_clave_globales(texto, fin), lambda: _calcular_globales(texto, fin)))
 
 
 def _calcular_globales(texto, fin):
@@ -1451,27 +1589,41 @@ def _calcular_globales(texto, fin):
     result.append(legibilidad)
     pragmaticos = llm_text(jev,texto, fin)
     result.append(pragmaticos)
+    for bloque in result:
+        for comentarios in bloque.values():
+            posiciones_a_utf16(comentarios, texto)
     return result
+
+
+@app.exception_handler(ErrorOllama)
+async def responder_error_ollama(request: Request, exc: ErrorOllama):
+    print(f"Error de Ollama en {request.url.path}: {str(exc)[:300]}")
+    return JSONResponse(
+        {"error": "El modelo de lenguaje no está disponible o tarda demasiado. Prueba de nuevo en unos minutos."},
+        status_code=503)
 
 
 @app.post("/generar_sugerencia")
 async def generar_sugerencia(request: Request):
-    try:
-        data = await request.json()
-        oracion = data.get("oracion")
-        palabra = data.get("palabra")
-        criterio = data.get("criterio")
-        result = await en_hilo_modelos(obtenerSugerencia, oracion, palabra, criterio)
-        return JSONResponse({"sugerencia": result})
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        raise
+    data = await leer_json(request)
+    oracion = campo_texto(data, "oracion")
+    if not oracion.strip():
+        raise PeticionInvalida("El campo «oracion» está vacío.")
+    # La palabra no siempre llega: hay criterios que se refieren a la oración completa
+    palabra = campo_texto(data, "palabra") if data.get("palabra") is not None else None
+    criterio = campo_texto(data, "criterio")
+
+    result = await en_hilo_modelos(obtenerSugerencia, oracion, palabra, criterio)
+    if sin_cambios(result):
+        return JSONResponse({
+            "sugerencia": None,
+            "mensaje": "El modelo no ha encontrado una alternativa mejor para esta oración."
+        })
+    return JSONResponse({"sugerencia": result})
 
 @app.post("/generar_tabla")
 async def generar_tabla(request: Request):
-    data = await request.json()
-    texto = data["texto"]
+    texto = campo_texto(await leer_json(request), "texto")
 
     resultado = await en_hilo_modelos(generar_tabla_html, texto)
 

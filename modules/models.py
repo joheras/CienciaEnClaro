@@ -1,6 +1,83 @@
-from ollama import chat
+import os
+import re
+import threading
+from urllib.parse import urlsplit
+
+import httpx
+import ollama
 from ollama import ChatResponse
 import json
+
+MODELO_OLLAMA = os.getenv("OLLAMA_MODEL") or "gemma4:e4b"
+
+# El navegador cancela la sugerencia a los 30 s: hay que fallar antes para que llegue el mensaje de error
+TIMEOUT_SUGERENCIA_SEG = 25
+
+
+def url_ollama(por_defecto):
+    """Dirección de Ollama según OLLAMA_HOST, que admite "host", "host:puerto" o una URL completa, o
+    por_defecto si la variable no está definida."""
+    host = (os.getenv("OLLAMA_HOST") or "").strip().rstrip("/")
+    if not host:
+        return por_defecto
+    if "://" in host:
+        return host
+    host = "http://" + host
+    return host if urlsplit(host).port else host + ":11434"
+
+
+class ErrorOllama(Exception):
+    """Ollama no responde, tarda demasiado o devuelve un error."""
+
+
+cliente_ollama = ollama.Client(host=url_ollama(None), timeout=httpx.Timeout(TIMEOUT_SUGERENCIA_SEG, connect=5))
+
+
+_cargando_modelo = threading.Lock()
+
+
+def cargar_modelo_en_segundo_plano():
+    """Pide a Ollama que cargue el modelo, sin límite corto. Si el modelo no estaba en memoria, cargarlo puede
+    tardar más que TIMEOUT_SUGERENCIA_SEG, y al cortar la petición Ollama cancela también la carga: sin esto,
+    todos los intentos fallarían. Así, el siguiente lo encuentra cargado."""
+    if not _cargando_modelo.acquire(blocking=False):
+        return  # ya se está cargando
+
+    def cargar():
+        try:
+            ollama.Client(host=url_ollama(None), timeout=300).chat(model=MODELO_OLLAMA, messages=[])
+        except Exception as e:
+            print(f"No se ha podido cargar el modelo de Ollama: {type(e).__name__}: {str(e)[:200]}")
+        finally:
+            _cargando_modelo.release()
+
+    threading.Thread(target=cargar, daemon=True).start()
+
+
+def preguntar_ollama(instruccion):
+    try:
+        response: ChatResponse = cliente_ollama.chat(
+            model = MODELO_OLLAMA,
+            messages = [
+                {
+                    "role": "user",
+                    "content": instruccion
+                }
+            ],
+            think = False
+        )
+    except httpx.ReadTimeout as e:
+        cargar_modelo_en_segundo_plano()
+        raise ErrorOllama("ReadTimeout") from e
+    except (ollama.ResponseError, ConnectionError, httpx.HTTPError, ValueError) as e:  # ValueError: respuesta ilegible
+        raise ErrorOllama(f"{type(e).__name__}: {e}") from e
+    return (response.message.content or "").strip()
+
+
+def sin_cambios(sugerencia):
+    """True si el modelo no propone nada: respuesta vacía o SIN_CAMBIOS, aunque venga con comillas o punto."""
+    return not sugerencia or re.fullmatch(r"\W*SIN[_ ]CAMBIOS\W*", sugerencia, re.IGNORECASE) is not None
+
 
 def obtenerSugerenciaParrafo(comment):
     texto = comment.get("texto", "")
@@ -18,20 +95,7 @@ def obtenerSugerenciaParrafo(comment):
     DEVUELVE SOLO EL NUEVO PÁRRAFO, SIN COMILLAS, SIN EXPLICACIONES, SIN SALTOS DE LÍNEA INICIALES NI FINALES.
     """)
 
-    response: ChatResponse = chat(
-        #model = "nichonauta/pepita-2-2b-it-v5",
-        #model = "mistral",
-        model = "gemma4:e4b",
-        messages = [
-            {
-                "role": "user",
-                "content": instruccion
-            }
-        ],
-    think= False
-    )
-    sugerencia = response.message.content.strip()
-    return sugerencia
+    return preguntar_ollama(instruccion)
 
 def obtenerSugerencia(oracion, palabra, criterio):
     instrucciones_criterios = {
@@ -183,18 +247,4 @@ def obtenerSugerencia(oracion, palabra, criterio):
         No añadas explicaciones, comillas ni comentarios.
         """
 
-    response: ChatResponse = chat(
-        #model = "nichonauta/pepita-2-2b-it-v5",
-        #model = "mistral",
-        #model = "gemma4:e4b",
-        model = "gemma4:e4b",
-        messages = [
-            {
-                "role": "user",
-                "content": instruccion
-            }
-        ],
-    think= False
-    )
-    sugerencia = response.message.content.strip()
-    return sugerencia
+    return preguntar_ollama(instruccion)
